@@ -282,9 +282,13 @@ class PaperEngine:
                           "sequence": 0, "equity": [],
                           "peak_equity": self.config["account"]["initial_capital"],
                           "max_drawdown_percent": 0.0, "last_exit_bar_open_ms": None}
+        self.state.setdefault("last_trade_id", self.state["seen_trade_ids"][-1] if self.state["seen_trade_ids"] else None)
 
     def _event(self, kind, message, stamp, data=None):
-        return {"type": kind, "message": message, "time_ms": int(stamp), "data": copy.deepcopy(data or {})}
+        result = {"type": kind, "message": message, "time_ms": int(stamp), "data": copy.deepcopy(data or {})}
+        if getattr(self, "execution_context", None):
+            result["data"]["execution_context"] = copy.deepcopy(self.execution_context)
+        return result
 
     def _stamp(self, value, label):
         return _number(value, label, 0, integer=True)
@@ -614,6 +618,8 @@ class PaperEngine:
                  "exit_time_ms": None, "exit_fill": None, "exit_reason": None,
                  "gross_pnl": None, "net_pnl": None, "balance_after": None,
                  "audit": order["audit"], "stop_history": [{"time_ms": timestamp_ms, "stop": stop, "reason": "initial"}]}
+        if getattr(self, "execution_context", None):
+            trade["entry_origin"] = copy.deepcopy(self.execution_context)
         self.state["position"] = trade
         self.state["setup"] = None
         self._record_equity(timestamp_ms)
@@ -633,6 +639,8 @@ class PaperEngine:
         p.update(status="closed", exit_time_ms=timestamp_ms, exit_received_ms=received_ms,
                  exit_fill=fill, exit_reason=reason, exit_fee=fee, gross_pnl=gross,
                  net_pnl=gross - p["entry_fee"] - fee, balance_after=self.state["cash"])
+        if getattr(self, "execution_context", None):
+            p["exit_origin"] = copy.deepcopy(self.execution_context)
         if self.state["pending_exit"]:
             p["exit_signal"] = self.state["pending_exit"]
         self.state["trades"].append(p)
@@ -666,12 +674,16 @@ class PaperEngine:
             trade_id = str(trade_id)
             if trade_id in self.state["seen_trade_ids"]:
                 return []
+            previous_id = self.state.get("last_trade_id")
+            if previous_id is not None and trade_id.isdigit() and str(previous_id).isdigit() and int(trade_id) <= int(previous_id):
+                return []
         last = self.state["last_quote_timestamp_ms"]
         if last is not None and timestamp_ms < last:
             return []
         if last is not None and timestamp_ms == last and trade_id is None and price == self.state["last_price"]:
             return []
         if trade_id is not None:
+            self.state["last_trade_id"] = trade_id
             self.state["seen_trade_ids"].append(trade_id)
             del self.state["seen_trade_ids"][:-2000]
         self.state["last_quote_timestamp_ms"] = timestamp_ms
@@ -767,7 +779,7 @@ class PaperEngine:
                                            "price_tick_size": (self.state["filters"] or {}).get("tick_size"),
                                            "funding_included": False, "mark_price_triggers_included": False,
                                            "liquidation_included": False,
-                                           "drawdown": "observed quote equity; gaps are not reconstructed",
+                                           "drawdown": "observed and verified historical aggregate-trade equity",
                                            "warmup_bars": WARMUP_BARS, "last_bar_close_ms": self.state["last_bar_close_ms"],
                                            "last_quote_timestamp_ms": self.state["last_quote_timestamp_ms"],
                                            "strategy_version": self.config["strategy"]["version"]}})

@@ -23,7 +23,7 @@ else:
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = ROOT.parents[1]
-VERSION = "0.1.4"
+VERSION = "0.2.0"
 
 
 def handler_for(manager, port):
@@ -93,7 +93,7 @@ def handler_for(manager, port):
             if self.command == "GET":
                 if path == "/api/bootstrap":
                     return self._send({"app": {"name": "模拟交易", "version": VERSION,
-                        "execution_note": "公开实时成交价驱动模拟；收盘信号后等待下一可用价格成交；未计资金费、标记价及强平。"},
+                        "execution_note": "公开成交价驱动模拟；收盘信号后等待后续价格成交；断线或暂停后回放历史成交补算账户；未计资金费、标记价及强平。"},
                         "intervals": list(INTERVAL_MS), "strategies": manager.strategies(),
                         "tasks": manager.list_tasks(), "market": manager.market,
                         "defaults": {"account": DEFAULT_ACCOUNT}})
@@ -116,12 +116,15 @@ def handler_for(manager, port):
                     if len(parts) == 4 and parts[3] == "trades.csv":
                         columns = ["id", "side", "status", "signal_time_ms", "entry_time_ms", "entry_reference", "entry_fill",
                                    "quantity", "entry_notional", "margin_used", "initial_stop", "stop", "target", "activation_level",
-                                   "exit_time_ms", "exit_fill", "exit_reason", "entry_fee", "exit_fee", "gross_pnl", "net_pnl", "balance_after"]
+                                   "exit_time_ms", "exit_fill", "exit_reason", "entry_fee", "exit_fee", "gross_pnl", "net_pnl", "balance_after",
+                                   "entry_origin", "exit_origin"]
                         stream = io.StringIO()
                         stream.write("\ufeff")
                         writer = csv.DictWriter(stream, columns, extrasaction="ignore")
                         writer.writeheader()
-                        writer.writerows(detail["trades"])
+                        for trade in detail["trades"]:
+                            writer.writerow({**trade, **{key: json.dumps(trade[key], ensure_ascii=False) if trade.get(key) else ""
+                                                          for key in ("entry_origin", "exit_origin")}})
                         return self._send(stream.getvalue(), mime="text/csv; charset=utf-8",
                             headers={"Content-Disposition": 'attachment; filename="trades-%s.csv"' % parts[2]})
                 files = {"/": ROOT / "frontend/index.html", "/assets/app.js": ROOT / "frontend/app.js",

@@ -4,7 +4,7 @@
   const main = document.getElementById('main');
   const statusLabel = document.getElementById('server-state');
   const STORAGE_KEY = 'paper-trading.selected-task';
-  const statusNames = {draft: '草稿', starting: '启动中', running: '运行中', paused: '暂停开仓', manual_paused: '手动暂停', connection_paused: '行情恢复中', ending: '结束中', stopped: '已结束', error: '异常'};
+  const statusNames = {draft: '草稿', starting: '启动中', running: '运行中', paused: '已暂停', manual_paused: '手动暂停', connection_paused: '行情恢复中', ending: '结束中', stopped: '已结束', error: '异常'};
   const exitNames = {rr15: '固定 1.5R', trail_ema: '1.5R 后 EMA 追踪', ema_slow: '1.5R 后 EMA 变缓退出', ema_turn: '1.5R 后 EMA 转向退出'};
   const opNames = {gt: '大于 >', gte: '大于等于 ≥', lt: '小于 <', lte: '小于等于 ≤', cross_up: '上穿', cross_down: '下穿', between: '位于区间', bullish: 'K线收涨（阳线）', bearish: 'K线收跌（阴线）', wick_above: '整根K在线上方', wick_below: '整根K在线下方'};
   const sourceNames = {open: '开盘价', high: '最高价', low: '最低价', close: '收盘价', volume: '成交量'};
@@ -161,8 +161,8 @@
     const connectionPause = task.status === 'paused' && task.pause_reason === 'connection' && !manualPause && !ending;
     let buttons = `<button class="button" data-action="copy-task"${busy}>复制配置</button>`;
     if (task.status === 'draft') buttons += `<button class="button" data-action="edit-draft"${busy}>继续配置</button><button class="button button-primary" data-action="task-start"${busy}>启动模拟</button>`;
-    if ((task.status === 'running' || connectionPause) && !ending) buttons += `<button class="button" data-action="task-pause"${busy}>暂停开新仓</button>`;
-    if (task.status === 'paused' && !ending && !connectionPause) buttons += `<button class="button button-primary" data-action="task-resume"${state.actionBusy || task.connection?.status !== 'connected' ? ' disabled' : ''}${task.connection?.status !== 'connected' ? ' title="行情恢复正常后才能手动恢复开仓"' : ''}>恢复开新仓</button>`;
+    if ((task.status === 'running' || connectionPause) && !ending) buttons += `<button class="button" data-action="task-pause"${busy}>暂停模拟</button>`;
+    if (task.status === 'paused' && !ending && !connectionPause) buttons += `<button class="button button-primary" data-action="task-resume"${busy}>恢复模拟</button>`;
     if (task.status === 'error' && !ending) buttons += `<button class="button" data-action="task-start"${busy}>重试连接 / 恢复初始化</button>`;
     if (['running', 'paused', 'error'].includes(task.status) && !ending) buttons += `<button class="button" data-action="task-stop"${busy}>结束任务</button>`;
     if (data.position || data.pending_order) buttons += `<button class="button button-danger" data-action="task-close"${busy}>平仓并结束</button>`;
@@ -172,10 +172,14 @@
     let notice = '';
     if (state.taskError) notice = `<div class="notice error">页面与后台连接中断：${esc(state.taskError)} 下方保留最后一次成功读取的数据。</div>`;
     else if (task.status === 'draft') notice = '<div class="notice">这是已保存的草稿。启动后才会接收行情并等待新的实时交易信号；历史预热不会补开历史订单。</div>';
-    else if (connectionPause) notice = `<div class="notice warning">行情恢复中：${esc(connection.message || '正在重新连接并补齐K线。')} 恢复后自动等待新信号，缺口不补交易。此时点击“暂停开新仓”可改为手动暂停。</div>`;
-    else if (task.status === 'paused' && manualPause && !ending) notice = `<div class="notice${connection.status !== 'connected' ? ' warning' : ''}">已手动暂停开新仓；现有持仓继续管理。${connection.status === 'connected' ? '需要继续开仓时，请点击“恢复开新仓”。' : `行情仍在恢复，连接正常后才能手动恢复。${esc(connection.message || '')}`}</div>`;
+    else if (connectionPause) notice = '<div class="notice warning">行情恢复中：正在校验历史逐笔成交与K线，按时间顺序补算交易、持仓和账户。数据完整后一起更新；缺失时保持恢复中并重试。此时也可暂停模拟；恢复时会从暂停位置继续补算。</div>';
+    else if (task.status === 'paused' && manualPause && !ending) notice = '<div class="notice">模拟已暂停：账户、持仓和策略计算保留在暂停位置，图表可继续查看行情。点击“恢复模拟”后，会补算暂停期间的交易、费用和账户变动，再接回实时模拟。</div>';
     else if (connection.message || !['connected', 'live', 'ok', 'healthy', 'running'].includes(connection.status)) notice = `<div class="notice ${task.status === 'error' || connection.status === 'error' ? 'error' : 'warning'}">${esc(connection.message || (task.status === 'stopped' ? '任务已结束，保留账户与历史记录。' : '正在等待或恢复行情。'))}</div>`;
-    if (data.pending_order) notice += '<div class="notice gap-small">有模拟订单等待后续有效实时报价成交。信号价与最终模拟成交价可能不同。</div>';
+    if (task.recovery_in_progress) {
+      const progress = task.replay_progress;
+      notice += `<div class="notice gap-small">${progress ? `历史补算至 ${msDate(progress.through_ms)}，本轮目标 ${msDate(progress.target_ms)}；已处理 ${number(progress.quotes, 0)} 笔聚合成交。` : '历史补算完成前保留上次完整账户。'} 暂停会保留当前计算位置，恢复后补算期间的策略交易；结束和平仓按操作时间生效。</div>`;
+    }
+    if (data.pending_order) notice += `<div class="notice gap-small">${manualPause && !ending ? '待成交订单保留在暂停位置，恢复时按历史价格顺序补算。' : '有模拟订单等待后续有效价格成交。信号价与最终模拟成交价可能不同。'}</div>`;
     if (data.pending_exit || (task.end_requested && data.position)) notice += `<div class="notice gap-small">${data.pending_exit ? '已请求平仓，等待下一笔有效实时报价。' : '已停止开新仓；现有持仓退出后结束任务。'}</div>`;
     document.getElementById('task-notice').innerHTML = notice;
     document.getElementById('kpi-grid').innerHTML = [
@@ -193,8 +197,8 @@
     for (const button of main.querySelectorAll('[data-tab]')) button.setAttribute('aria-selected', button.dataset.tab === state.tab);
     const container = document.getElementById('tab-content'); container.setAttribute('aria-labelledby', `tab-${state.tab}`);
     const data = state.detail;
-    const quote = data.position ? [data.metadata?.last_price, data.metadata?.last_quote_timestamp_ms, data.task.connection?.status, data.task.recovery_in_progress, state.taskError] : null;
-    const relevant = state.tab === 'trades' ? [data.trades, data.position, quote, state.tradeFilter, state.selectedTrade] : state.tab === 'config' ? [data.task.config, data.task.status] : state.tab === 'logs' ? data.logs : [data.account, data.equity, data.position];
+    const quote = data.position ? [data.metadata?.last_price, data.metadata?.last_quote_timestamp_ms, data.task.connection?.status, data.task.recovery_in_progress, data.task.manual_paused, state.taskError] : null;
+    const relevant = state.tab === 'trades' ? [data.trades, data.position, quote, state.tradeFilter, state.selectedTrade] : state.tab === 'config' ? [data.task.config, data.task.status, data.task.last_replay, data.task.replay_baseline_ms] : state.tab === 'logs' ? data.logs : [data.account, data.equity, data.position];
     const signature = `${data.task.id}:${state.tab}:${JSON.stringify(relevant)}`;
     if (state.tabSignature === signature) return;
     saveTabUi(container);
@@ -236,8 +240,25 @@
   function currentTradeQuote(data = state.detail) {
     const value = data?.metadata?.last_price, time = data?.metadata?.last_quote_timestamp_ms;
     if (!finite(value) || Number(value) <= 0 || !finite(time) || Number(time) <= 0) return {value: null, time: null, label: '等待实时报价'};
-    const label = state.taskError ? '最近报价 · 后台未连接' : data.task.connection?.status !== 'connected' || data.task.recovery_in_progress ? '最近报价 · 行情恢复中' : '最新报价';
+    const label = state.taskError ? '最近报价 · 后台未连接' : data.task.manual_paused ? '账户暂停时价格' : data.task.connection?.status !== 'connected' || data.task.recovery_in_progress ? '最近报价 · 行情恢复中' : '最新报价';
     return {value: Number(value), time: Number(time), label};
+  }
+
+  function replayOrigin(origin) { return origin?.mode === 'historical_replay'; }
+  function tradeReplayBadge(trade) {
+    const parts = [];
+    if (replayOrigin(trade.entry_origin)) parts.push('补算开仓');
+    if (replayOrigin(trade.exit_origin)) parts.push('补算平仓');
+    return parts.length ? `<span class="table-subtext">${parts.map(esc).join(' · ')}</span>` : '';
+  }
+  function tradeOriginDetails(trade) {
+    const fields = [];
+    for (const [label, origin] of [['开仓', trade.entry_origin], ['平仓', trade.exit_origin]]) {
+      if (!replayOrigin(origin)) continue;
+      fields.push(detailItem(`${label}来源`, `历史补算 · ${fullDate(origin.replayed_at_ms)}`));
+      fields.push(detailItem(`${label}补算区间`, `${fullDate(origin.from_ms)} ～ ${fullDate(origin.through_ms)}`));
+    }
+    return fields.join('');
   }
 
   function renderTrades(container) {
@@ -251,8 +272,8 @@
       const targetLabel = trade.target !== null && trade.target !== undefined ? price(trade.target) : `${price(trade.activation_level)}<span class="table-subtext">激活位 · 无固定止盈</span>`;
       const net = open ? null : trade.net_pnl;
       const currentPrice = open ? `${price(quote.value)}<span class="table-subtext">${esc(quote.label)}${quote.time ? ` · ${msDate(quote.time)}` : ''}</span>` : '—';
-      return `<tr class="trade-row" data-trade-id="${esc(trade.id)}" tabindex="0" aria-selected="${state.selectedTrade === trade.id}"><td>#${esc(shortId(trade.id))}<span class="table-subtext ${trade.side === 'long' ? 'positive' : 'negative'}">${trade.side === 'long' ? '做多' : '做空'}${open ? ' · 持仓中' : ''}</span></td><td>${msDate(trade.entry_time_ms)}</td><td>${price(trade.entry_fill)}<span class="table-subtext">信号 ${price(trade.entry_reference)}</span></td><td>${currentPrice}</td><td>${price(trade.initial_stop)}<span class="table-subtext">当前 ${price(trade.stop ?? trade.initial_stop)}</span></td><td>${targetLabel}</td><td>${open ? '—' : msDate(trade.exit_time_ms)}</td><td>${open ? '—' : price(trade.exit_fill)}<span class="table-subtext">${open ? '持仓中' : esc(reasonNames[trade.exit_reason] || trade.exit_reason || '—')}</span></td><td>${price(trade.quantity)}<span class="table-subtext">${number(trade.margin_used)} U</span></td><td>${number(Number(trade.entry_fee || 0) + Number(trade.exit_fee || 0), 4)}</td><td class="${pnlClass(net)}">${open ? '未结算' : signed(net)}</td><td class="${pnlClass(net)}">${open ? '持仓中' : finite(net) ? Number(net) > 0 ? 'Win' : Number(net) < 0 ? 'Loss' : 'Flat' : '—'}</td><td>${open ? '—' : number(trade.balance_after)}</td></tr>`;
-    }).join('')}</tbody></table></div>` : '<div class="panel empty"><h3>当前没有交易记录</h3><p>任务运行后，满足策略条件才会产生实时模拟订单。</p></div>'}<p class="form-note">Win / Loss 以已平仓净盈亏判断；持仓中的浮动盈亏单独展示，不计入胜率。点击交易行定位图表。</p><div id="trade-detail"></div>`;
+      return `<tr class="trade-row" data-trade-id="${esc(trade.id)}" tabindex="0" aria-selected="${state.selectedTrade === trade.id}"><td>#${esc(shortId(trade.id))}<span class="table-subtext ${trade.side === 'long' ? 'positive' : 'negative'}">${trade.side === 'long' ? '做多' : '做空'}${open ? ' · 持仓中' : ''}</span>${tradeReplayBadge(trade)}</td><td>${msDate(trade.entry_time_ms)}</td><td>${price(trade.entry_fill)}<span class="table-subtext">信号 ${price(trade.entry_reference)}</span></td><td>${currentPrice}</td><td>${price(trade.initial_stop)}<span class="table-subtext">当前 ${price(trade.stop ?? trade.initial_stop)}</span></td><td>${targetLabel}</td><td>${open ? '—' : msDate(trade.exit_time_ms)}</td><td>${open ? '—' : price(trade.exit_fill)}<span class="table-subtext">${open ? '持仓中' : esc(reasonNames[trade.exit_reason] || trade.exit_reason || '—')}</span></td><td>${price(trade.quantity)}<span class="table-subtext">${number(trade.margin_used)} U</span></td><td>${number(Number(trade.entry_fee || 0) + Number(trade.exit_fee || 0), 4)}</td><td class="${pnlClass(net)}">${open ? '未结算' : signed(net)}</td><td class="${pnlClass(net)}">${open ? '持仓中' : finite(net) ? Number(net) > 0 ? 'Win' : Number(net) < 0 ? 'Loss' : 'Flat' : '—'}</td><td>${open ? '—' : number(trade.balance_after)}</td></tr>`;
+    }).join('')}</tbody></table></div>` : '<div class="panel empty"><h3>当前没有交易记录</h3><p>任务运行后，满足策略条件才会产生实时模拟订单。</p></div>'}<p class="form-note">Win / Loss 以已平仓净盈亏判断；持仓中的浮动盈亏单独展示，不计入胜率。历史补算开仓和平仓分别标注。点击交易行定位图表。</p><div id="trade-detail"></div>`;
     const selected = trades.find(trade => trade.id === state.selectedTrade);
     if (selected) renderTradeDetail(selected);
   }
@@ -265,7 +286,7 @@
     const history = trade.stop_history || [];
     const quote = currentTradeQuote(), open = trade.status === 'open' || !trade.exit_time_ms;
     const liveDetails = open ? `${detailItem('当前价格', price(quote.value))}${detailItem(quote.label, fullDate(quote.time))}` : '';
-    node.innerHTML = `<section class="details-panel"><div class="row"><h3>#${esc(shortId(trade.id))} · ${trade.side === 'long' ? '多单' : '空单'}明细</h3><button class="button button-small" data-action="focus-trade">定位K线</button></div><div class="detail-grid">${detailItem('信号确认时间', fullDate(trade.signal_time_ms))}${detailItem('模拟开仓时间', fullDate(trade.entry_time_ms))}${detailItem('信号参考价', price(trade.entry_reference))}${detailItem('模拟开仓价', price(trade.entry_fill))}${liveDetails}${detailItem('初始止损 / 当前止损', `${price(trade.initial_stop)} / ${price(trade.stop ?? trade.initial_stop)}`)}${detailItem('固定止盈', trade.target == null ? '无固定止盈' : price(trade.target))}${detailItem('退出激活价', price(trade.activation_level))}${detailItem('数量 / 名义金额', `${price(trade.quantity)} / ${number(trade.entry_notional)} U`)}${detailItem('平仓时间', fullDate(trade.exit_time_ms))}${detailItem('模拟平仓价 / 原因', `${price(trade.exit_fill)} / ${reasonNames[trade.exit_reason] || trade.exit_reason || '持仓中'}`)}${detailItem('开仓费 / 平仓费', `${number(trade.entry_fee, 4)} / ${number(trade.exit_fee, 4)} U`)}${detailItem('毛盈亏 / 净盈亏', `${signed(trade.gross_pnl)} / ${signed(trade.net_pnl)} U`)}</div>${history.length ? `<details class="gap-small"><summary>查看止损变化（按生效时间展示）</summary><div class="table-wrap gap-small"><table><thead><tr><th>生效时间</th><th>止损价</th><th>原因</th></tr></thead><tbody>${history.map(item => `<tr><td>${msDate(stopTime(item, trade.entry_time_ms))}</td><td>${price(item.stop)}</td><td>${esc(item.reason || '止损更新')}</td></tr>`).join('')}</tbody></table></div></details>` : ''}<details class="gap-small"><summary>查看完整信号条件与指标审计</summary>${jsonBlock(trade.audit || {message: '此笔交易没有附加条件审计。'})}</details></section>`;
+    node.innerHTML = `<section class="details-panel"><div class="row"><h3>#${esc(shortId(trade.id))} · ${trade.side === 'long' ? '多单' : '空单'}明细</h3><button class="button button-small" data-action="focus-trade">定位K线</button></div><div class="detail-grid">${detailItem('信号确认时间', fullDate(trade.signal_time_ms))}${detailItem('模拟开仓时间', fullDate(trade.entry_time_ms))}${detailItem('信号参考价', price(trade.entry_reference))}${detailItem('模拟开仓价', price(trade.entry_fill))}${liveDetails}${detailItem('初始止损 / 当前止损', `${price(trade.initial_stop)} / ${price(trade.stop ?? trade.initial_stop)}`)}${detailItem('固定止盈', trade.target == null ? '无固定止盈' : price(trade.target))}${detailItem('退出激活价', price(trade.activation_level))}${detailItem('数量 / 名义金额', `${price(trade.quantity)} / ${number(trade.entry_notional)} U`)}${detailItem('平仓时间', fullDate(trade.exit_time_ms))}${detailItem('模拟平仓价 / 原因', `${price(trade.exit_fill)} / ${reasonNames[trade.exit_reason] || trade.exit_reason || '持仓中'}`)}${detailItem('开仓费 / 平仓费', `${number(trade.entry_fee, 4)} / ${number(trade.exit_fee, 4)} U`)}${detailItem('毛盈亏 / 净盈亏', `${signed(trade.gross_pnl)} / ${signed(trade.net_pnl)} U`)}${tradeOriginDetails(trade)}</div>${history.length ? `<details class="gap-small"><summary>查看止损变化（按生效时间展示）</summary><div class="table-wrap gap-small"><table><thead><tr><th>生效时间</th><th>止损价</th><th>原因</th></tr></thead><tbody>${history.map(item => `<tr><td>${msDate(stopTime(item, trade.entry_time_ms))}</td><td>${price(item.stop)}</td><td>${esc(item.reason || '止损更新')}</td></tr>`).join('')}</tbody></table></div></details>` : ''}<details class="gap-small"><summary>查看完整信号条件与指标审计</summary>${jsonBlock(trade.audit || {message: '此笔交易没有附加条件审计。'})}</details></section>`;
   }
 
   function renderAccount(container) {
@@ -279,7 +300,7 @@
 
   function renderConfig(container) {
     const task = state.detail.task, config = task.config || {}, strategy = config.strategy || {}, account = config.account || {};
-    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd><dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section><section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>行情重连并补齐K线后自动等待新信号；手动暂停需要手动恢复；缺口不补交易。</li><li>断线和恢复情况记录在日志；无法完整观测的价格路径应结合数据质量记录判断。</li></ul>${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
+    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd><dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section><section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>休眠、断线、重启或手动恢复模拟后，按真实历史聚合成交与K线顺序补算交易、费用、持仓、余额和权益；完整校验后更新账户。暂停冻结计算位置，恢复仍会补算暂停期间的策略交易。</li><li>历史成交缺失时保持恢复中并重试，不用K线高低价猜测触价顺序。补算交易保留来源和补算时间；旧版已经跳过的缺口不静默覆盖。</li></ul>${task.last_replay ? `<p class="form-note">最近历史补算：${fullDate(task.last_replay.from_ms)} ～ ${fullDate(task.last_replay.through_ms)}，${number(task.last_replay.quotes, 0)} 笔聚合成交、${number(task.last_replay.bars, 0)} 根K线；完成于 ${fullDate(task.last_replay.completed_at_ms)}。</p>` : ''}${task.replay_baseline_ms ? `<p class="form-note">账户补算基线：${fullDate(task.replay_baseline_ms)}。旧版已跳过的缺口若需重建，应另建隔离回测，不叠加改写当前账户。</p>` : ''}${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
   }
 
   function renderLogs(container) {
@@ -705,8 +726,8 @@
         const exit = candleTime(trade.exit_time_ms, data.task.interval);
         const signal = candleTime(Number(trade.signal_time_ms) - 1, data.task.interval);
         if (pointTimes.has(signal)) markers.push({time: signal, position: trade.side === 'long' ? 'belowBar' : 'aboveBar', color: '#728bea', shape: 'square', text: '信号'});
-        if (pointTimes.has(entry)) markers.push({time: entry, position: trade.side === 'long' ? 'belowBar' : 'aboveBar', color: trade.side === 'long' ? '#12ad8b' : '#e25e70', shape: trade.side === 'long' ? 'arrowUp' : 'arrowDown', text: `成交${trade.side === 'long' ? '多' : '空'}`});
-        if (trade.exit_time_ms && pointTimes.has(exit)) markers.push({time: exit, position: trade.side === 'long' ? 'aboveBar' : 'belowBar', color: '#b38ce6', shape: 'circle', text: '平'});
+        if (pointTimes.has(entry)) markers.push({time: entry, position: trade.side === 'long' ? 'belowBar' : 'aboveBar', color: trade.side === 'long' ? '#12ad8b' : '#e25e70', shape: trade.side === 'long' ? 'arrowUp' : 'arrowDown', text: `${replayOrigin(trade.entry_origin) ? '补算' : ''}成交${trade.side === 'long' ? '多' : '空'}`});
+        if (trade.exit_time_ms && pointTimes.has(exit)) markers.push({time: exit, position: trade.side === 'long' ? 'aboveBar' : 'belowBar', color: '#b38ce6', shape: 'circle', text: replayOrigin(trade.exit_origin) ? '补算平' : '平'});
       }
       context.candles.setMarkers(state.showPositions ? markers.sort((a, b) => a.time - b.time) : []);
       if (context.firstData && points.length) { context.chart.timeScale().fitContent(); context.firstData = false; }
@@ -820,7 +841,7 @@
       await api(`/api/tasks/${encodeURIComponent(id)}/action`, {method: 'POST', body: JSON.stringify({action})});
       if (state.taskId === id && state.view === 'task') await loadTask(true);
       await refreshTaskList();
-      notify({start: '已提交启动，请查看行情状态。', pause: '已暂停开新仓；现有持仓继续按规则管理。', resume: '已恢复开新仓。', stop: '已提交结束任务；已有持仓按退出规则处理。', close: '已请求下一笔有效报价平仓并结束。'}[action] || '操作已提交。');
+      notify({start: '已提交启动，请查看行情状态。', pause: '已暂停模拟；账户和策略保留在暂停位置，恢复后补算期间交易。', resume: '已提交恢复模拟，将先补算暂停期间的交易和账户。', stop: '已提交结束任务；已有持仓按退出规则处理。', close: '已请求下一笔有效报价平仓并结束。'}[action] || '操作已提交。');
     } catch (error) { notify(error.message, true); }
     finally { state.actionBusy = false; if (state.view === 'task' && state.detail && state.taskId === id) updateTaskView(); }
   }

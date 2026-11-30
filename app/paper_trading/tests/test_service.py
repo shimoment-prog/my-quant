@@ -26,9 +26,15 @@ def bar(index, opened=100, closed=101):
             "low": str(min(opened, closed) - 1), "volume": "10"}
 
 
+def trade_quote(price, stamp, identifier):
+    return {"price": str(price), "timestamp_ms": stamp, "trade_id": identifier,
+            "received_ms": stamp + 1, "event_time_ms": stamp}
+
+
 class Client:
     def __init__(self):
         self.bars = [bar(i) for i in range(200)]
+        self.quotes = []
         self.clock = 200 * STEP + 1
 
     def symbols(self):
@@ -43,6 +49,13 @@ class Client:
     def klines(self, _symbol, _interval, limit=500, start_ms=None, end_ms=None):
         return [b for b in self.bars if (start_ms is None or b["open_time_ms"] >= start_ms)
                 and (end_ms is None or b["open_time_ms"] <= end_ms)][-limit:]
+
+    def iter_agg_trades(self, _symbol, start_ms, end_ms, after_id=None, stop_event=None):
+        for quote in sorted(self.quotes, key=lambda item: (item["timestamp_ms"], item["trade_id"])):
+            if stop_event is not None and stop_event.is_set():
+                raise MarketDataError("fixture history cancelled")
+            if start_ms <= quote["timestamp_ms"] <= end_ms and (after_id is None or int(quote["trade_id"]) > int(after_id)):
+                yield copy.deepcopy(dict(quote, historical=True))
 
 
 class Feed:
@@ -65,8 +78,11 @@ class ServiceTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = Store(Path(self.tmp.name) / "state.db")
         self.client = Client()
+        clock_patch = patch("app.paper_trading.backend.service.now_ms", side_effect=lambda: self.client.clock)
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
         Feed.created = []
-        self.manager = Manager(self.store, self.client, Feed, online=False)
+        self.manager = Manager(self.store, self.client, Feed, online=False, event_workers=False)
         definition = copy.deepcopy(MANUAL_TEMPLATE["definition"])
         definition["long"]["conditions"] = [{"op": "bullish"}]
         definition["short"]["enabled"] = False
@@ -86,8 +102,7 @@ class ServiceTests(unittest.TestCase):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             task = self.manager.detail(identifier)["task"]
-            if task["connection"]["status"] == "connected":
-                self.assertEqual(task["status"], "running")
+            if task["connection"]["status"] == "connected" and task["status"] == "running":
                 return
             if task["status"] == "error":
                 self.fail(task["connection"]["message"])
@@ -95,11 +110,20 @@ class ServiceTests(unittest.TestCase):
         self.fail("task did not initialize")
 
     def event(self, kind, data):
+        if kind == "bar":
+            self.client.clock = max(self.client.clock, data["close_time_ms"] + 1,
+                                    data.get("received_ms", 0), data.get("event_time_ms", 0))
+            self.client.bars = [row for row in self.client.bars if row["open_time_ms"] != data["open_time_ms"]]
+            self.client.bars.append(copy.deepcopy(data))
+            self.client.bars.sort(key=lambda row: row["open_time_ms"])
         self.manager._feed_event(("ETHUSDT", "1m"), kind, data)
 
     def quote(self, price, stamp, identifier):
-        self.event("quote", {"price": str(price), "timestamp_ms": stamp, "trade_id": identifier,
-                            "received_ms": stamp + 1, "event_time_ms": stamp})
+        quote = trade_quote(price, stamp, identifier)
+        self.client.clock = max(self.client.clock, stamp + 1)
+        if not any(row["trade_id"] == identifier for row in self.client.quotes):
+            self.client.quotes.append(copy.deepcopy(quote))
+        self.event("quote", quote)
 
     def test_initial_connect_keeps_running_and_history_has_no_trades(self):
         identifier = self.create()
@@ -128,6 +152,47 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.manager.detail(b)["trades"], [])
         self.assertFalse(any(e["type"] == "entry_filled" for e in self.store.logs(b)))
 
+    def test_one_tasks_blocked_history_does_not_block_other_shared_feed_account(self):
+        a, b = self.create(1000, 50), self.create(3000, 50)
+        self.ready(a); self.ready(b)
+        self.open_position(a)
+        self.assertIsNotNone(self.manager.detail(b)["position"])
+        self.manager.shutdown()
+        self.manager = Manager(self.store, self.client, Feed, online=True, event_workers=True)
+        self.ready(a); self.ready(b)
+        entered, release = threading.Event(), threading.Event()
+        original = self.client.iter_agg_trades
+        def blocked(*args, **kwargs):
+            entered.set(); release.wait(3)
+            yield from original(*args, **kwargs)
+        self.client.iter_agg_trades = blocked
+        rt = self.manager._get(a)
+        with rt.lock:
+            rt.task["connection"]["status"] = "recovering"
+            rt.task["recovery_in_progress"] = True
+            rt.recovery_retry_at = 0
+            self.manager._sync_status(rt)
+        try:
+            self.quote(90, 201 * STEP + 2, 2)
+            self.assertTrue(entered.wait(1))
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline and self.manager.detail(b)["position"]:
+                time.sleep(.005)
+            self.assertIsNone(self.manager.detail(b)["position"])
+            self.assertEqual(self.manager.detail(b)["account"]["closed_count"], 1)
+            self.assertIsNotNone(self.manager.detail(a)["position"])
+            release.set()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and self.manager.detail(a)["position"]:
+                time.sleep(.005)
+            self.assertIsNone(self.manager.detail(a)["position"])
+            self.assertEqual(self.manager.detail(a)["account"]["closed_count"], 1)
+            self.assertEqual(self.manager.detail(a)["account"]["initial_capital"], 1000)
+            self.assertEqual(self.manager.detail(b)["account"]["initial_capital"], 3000)
+        finally:
+            release.set()
+            self.client.iter_agg_trades = original
+
     def test_partial_only_displayed_never_signals(self):
         identifier = self.create(); self.ready(identifier)
         self.event("partial", {**bar(200, 101, 102), "received_ms": 200 * STEP + 1})
@@ -136,7 +201,7 @@ class ServiceTests(unittest.TestCase):
         self.assertIsNone(data["pending_order"])
         self.assertEqual(data["task"]["last_bar_time_ms"], 200 * STEP)
         self.manager.shutdown()
-        restored = Manager(self.store, self.client, Feed, online=False)
+        restored = Manager(self.store, self.client, Feed, online=False, event_workers=False)
         try:
             self.assertFalse(restored.detail(identifier)["chart"]["candles"][-1]["closed"])
             self.assertEqual(restored.detail(identifier)["chart"]["candles"][-1]["time"], 200 * STEP // 1000)
@@ -205,7 +270,7 @@ class ServiceTests(unittest.TestCase):
         identifier = self.create(); self.ready(identifier)
         self.quote(101.5, 200 * STEP + 2, 99)
         self.manager.shutdown()
-        other = Manager(self.store, self.client, Feed, online=False)
+        other = Manager(self.store, self.client, Feed, online=False, event_workers=False)
         try:
             self.assertEqual(other.detail(identifier)["chart"], self.manager.detail(identifier)["chart"])
             self.assertEqual(other.detail(identifier)["account"], self.manager.detail(identifier)["account"])
@@ -213,9 +278,11 @@ class ServiceTests(unittest.TestCase):
         finally:
             other.shutdown()
 
-    def test_recovery_auto_resumes_new_signals_without_backfilling_trades(self):
+    def test_recovery_replays_entry_exit_fees_and_account_then_resumes_live_signals(self):
         identifier = self.create(); self.ready(identifier)
-        self.client.bars += [bar(200), bar(201)]
+        self.client.bars += [bar(200), bar(201, 101, 100)]
+        self.client.quotes += [trade_quote(101.01, 201 * STEP + 1, 1),
+                               trade_quote(104, 201 * STEP + 2, 2)]
         self.client.clock = 202 * STEP + 1
         self.event("connection", {"status": "reconnecting", "message": "gap", "received_ms": self.client.clock})
         self.event("connection", {"status": "connected", "message": "restored", "received_ms": self.client.clock})
@@ -223,13 +290,20 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(data["task"]["status"], "running")
         self.assertIsNone(data["task"]["pause_reason"])
         self.assertEqual(data["task"]["last_bar_time_ms"], 202 * STEP)
-        self.assertEqual(data["trades"], [])
+        self.assertEqual(data["account"]["closed_count"], 1)
+        self.assertIsNone(data["position"])
+        self.assertEqual(data["trades"][0]["entry_time_ms"], 201 * STEP + 1)
+        self.assertEqual(data["trades"][0]["exit_time_ms"], 201 * STEP + 2)
+        self.assertGreater(data["account"]["fees_paid"], 0)
+        self.assertAlmostEqual(data["account"]["balance"], 1000 + data["trades"][0]["net_pnl"])
+        self.assertEqual(data["account"]["equity"], data["account"]["balance"])
+        self.assertTrue(data["equity"])
         self.assertIsNone(data["pending_order"])
         self.assertIn("data_gap", [e["type"] for e in data["logs"]])
         self.assertIn("auto_resumed", [e["type"] for e in data["logs"]])
         self.event("bar", {**bar(202, 101, 102), "received_ms": 203 * STEP, "event_time_ms": 203 * STEP})
         self.assertIsNotNone(self.manager.detail(identifier)["pending_order"])
-        self.quote(102.1, 203 * STEP + 1, 1)
+        self.quote(102.1, 203 * STEP + 1, 3)
         self.assertIsNotNone(self.manager.detail(identifier)["position"])
 
     def test_manual_pause_remains_through_shared_feed_recovery(self):
@@ -245,7 +319,123 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.manager.detail(b)["task"]["status"], "paused")
         self.assertTrue(self.manager.detail(b)["task"]["manual_paused"])
         self.manager.action(b, "resume")
+        self.ready(b)
         self.assertEqual(self.manager.detail(b)["task"]["status"], "running")
+
+    def test_manual_pause_freezes_open_account_and_strategy_then_resume_replays_stop(self):
+        identifier = self.create(); self.open_position(identifier)
+        rt = self.manager._get(identifier)
+        checkpoint = rt.engine.snapshot()
+        self.manager.action(identifier, "pause")
+        self.assertEqual(rt.task["manual_pause_checkpoint_ms"], rt.task["replay_cursor_ms"])
+        self.quote(90, 201 * STEP + 2, 2)
+        self.event("partial", {**bar(201, 102, 90), "received_ms": 201 * STEP + 3})
+        self.assertEqual(rt.engine.snapshot(), checkpoint)
+        self.assertIsNotNone(self.manager.detail(identifier)["position"])
+        self.assertEqual(rt.partial["close"], 90)
+        self.manager.action(identifier, "resume")
+        self.ready(identifier)
+        detail = self.manager.detail(identifier)
+        self.assertIsNone(detail["position"])
+        self.assertEqual(detail["account"]["closed_count"], 1)
+        self.assertEqual(detail["trades"][-1]["exit_time_ms"], 201 * STEP + 2)
+        self.assertEqual(detail["trades"][-1]["exit_fill"], 90)
+
+    def test_replay_save_failure_keeps_account_candles_and_logs_at_checkpoint(self):
+        identifier = self.create(); self.ready(identifier)
+        rt = self.manager._get(identifier)
+        checkpoint = rt.engine.snapshot()
+        stored_candles = self.store.candles(identifier)[0]
+        self.client.bars += [bar(200), bar(201, 101, 100)]
+        self.client.quotes += [trade_quote(101.01, 201 * STEP + 1, 1),
+                               trade_quote(104, 201 * STEP + 2, 2)]
+        self.client.clock = 202 * STEP + 1
+        real_save = self.store.save
+        def fail_commit(task, state, events=(), candles=()):
+            if any(event["type"] == "history_replayed" for event in events):
+                raise sqlite3.OperationalError("simulated replay commit failure")
+            return real_save(task, state, events, candles)
+        with patch.object(self.store, "save", side_effect=fail_commit):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.manager._reconcile(rt)
+        self.assertEqual(rt.engine.snapshot(), checkpoint)
+        stored = next(state for task, state in self.store.load_tasks() if task["id"] == identifier)
+        self.assertEqual(stored, checkpoint)
+        self.assertEqual(self.store.candles(identifier)[0], stored_candles)
+        self.assertNotIn("entry_fill", [event["type"] for event in self.store.logs(identifier)])
+        self.manager._reconcile(rt)
+        detail = self.manager.detail(identifier)
+        self.assertEqual(detail["account"]["closed_count"], 1)
+        self.assertEqual(len([event for event in detail["logs"] if event["type"] == "entry_fill"]), 1)
+
+    def test_repeated_recovery_and_duplicate_first_live_quote_do_not_book_twice(self):
+        identifier = self.create(); self.ready(identifier)
+        rt = self.manager._get(identifier)
+        self.client.bars += [bar(200), bar(201, 101, 100)]
+        self.client.quotes += [trade_quote(101.01, 201 * STEP + 1, 1),
+                               trade_quote(104, 201 * STEP + 2, 2)]
+        self.client.clock = 202 * STEP + 1
+        self.manager._reconcile(rt)
+        checkpoint = rt.engine.snapshot()
+        self.manager._reconcile(rt)
+        self.assertEqual(rt.engine.snapshot(), checkpoint)
+        self.quote(104, 201 * STEP + 2, 2)
+        self.assertEqual(rt.engine.snapshot(), checkpoint)
+        self.assertEqual(self.manager.detail(identifier)["account"]["closed_count"], 1)
+        self.assertEqual(len([event for event in self.store.logs(identifier) if event["type"] == "entry_fill"]), 1)
+        self.assertEqual(len([event for event in self.store.logs(identifier) if event["type"] == "exit_fill"]), 1)
+
+    def replay_with_concurrent_control(self, action):
+        identifier = self.create(); self.ready(identifier)
+        rt = self.manager._get(identifier)
+        checkpoint = rt.engine.snapshot()
+        self.client.bars += [bar(200), bar(201, 101, 100), bar(202), bar(203, 101, 100)]
+        self.client.quotes += [trade_quote(101.01, 201 * STEP + 1, 1),
+                               trade_quote(104, 201 * STEP + 2, 2),
+                               trade_quote(101.01, 203 * STEP + 1, 3),
+                               trade_quote(104, 203 * STEP + 2, 4)]
+        self.client.clock = 204 * STEP + 1
+        entered, release = threading.Event(), threading.Event()
+        original = self.client.iter_agg_trades
+        def blocked(*args, **kwargs):
+            entered.set(); release.wait(2)
+            yield from original(*args, **kwargs)
+        self.client.iter_agg_trades = blocked
+        worker = threading.Thread(target=self.manager._try_reconcile, args=(rt,))
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        with patch("app.paper_trading.backend.service.now_ms", return_value=201 * STEP + 10):
+            self.manager.action(identifier, action)
+        release.set(); worker.join(2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(rt.engine.snapshot(), checkpoint)
+        self.client.iter_agg_trades = original
+        if action == "pause":
+            self.assertTrue(rt.task["manual_paused"])
+            self.manager.action(identifier, "resume")
+            self.ready(identifier)
+        else:
+            self.manager._reconcile(rt)
+        detail = self.manager.detail(identifier)
+        self.assertEqual(detail["account"]["closed_count"], 2 if action == "pause" else 1)
+        self.assertEqual(detail["trades"][0]["entry_time_ms"], 201 * STEP + 1)
+        self.assertEqual(detail["trades"][0]["exit_time_ms"], 201 * STEP + 2)
+        self.assertIsNone(detail["position"])
+        self.assertIsNone(detail["pending_order"])
+        self.assertEqual(detail["task"]["replay_controls"], [])
+        return detail
+
+    def test_pause_during_replay_discards_partial_calculation_and_resume_replays_every_trade(self):
+        detail = self.replay_with_concurrent_control("pause")
+        self.assertEqual(detail["task"]["status"], "running")
+        self.assertIsNone(detail["task"]["pause_reason"])
+        self.assertFalse(detail["task"]["manual_paused"])
+
+    def test_stop_during_replay_keeps_earlier_trades_and_stops_at_command_time(self):
+        detail = self.replay_with_concurrent_control("stop")
+        self.assertEqual(detail["task"]["status"], "stopped")
+        self.assertTrue(detail["task"]["end_requested"])
+        self.assertFalse(self.manager.feeds)
 
     def test_manual_pause_during_reconcile_is_not_overwritten(self):
         identifier = self.create(); self.ready(identifier)
@@ -269,21 +459,19 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(data["task"]["status"], "paused")
         self.assertIsNone(data["pending_order"])
 
-    def test_disconnect_cancels_stale_signals_even_without_missing_bar(self):
+    def test_disconnect_preserves_pending_signal_until_historical_or_next_price(self):
         identifier = self.create(); self.ready(identifier)
         self.event("bar", {**bar(200, 101, 102), "received_ms": 201 * STEP, "event_time_ms": 201 * STEP})
         self.assertIsNotNone(self.manager.detail(identifier)["pending_order"])
-        rt = self.manager._get(identifier)
+        pending = copy.deepcopy(self.manager.detail(identifier)["pending_order"])
         self.client.clock = 201 * STEP + 1
         self.event("connection", {"status": "reconnecting", "message": "short gap"})
-        rt.engine.state["pending_exit"] = {"reason": "ema_turn_close", "received_ms": 201 * STEP}
         self.event("connection", {"status": "connected", "message": "restored"})
         data = self.manager.detail(identifier)
         self.assertEqual(data["task"]["status"], "running")
-        self.assertIsNone(data["pending_order"])
-        self.assertIsNone(data["pending_exit"])
+        self.assertEqual(data["pending_order"], pending)
         self.quote(102.1, 201 * STEP + 2, 1)
-        self.assertIsNone(self.manager.detail(identifier)["position"])
+        self.assertIsNotNone(self.manager.detail(identifier)["position"])
 
     def test_reconnect_does_not_hide_strategy_error_or_skip_position_stop(self):
         identifier = self.create(); self.open_position(identifier)
@@ -306,7 +494,7 @@ class ServiceTests(unittest.TestCase):
             rt.task.pop("manual_paused")
             rt.task["status"] = "paused"
             self.manager._save(rt, [self.manager._event("connection", "reconnecting") for _ in range(300)])
-        other = Manager(self.store, self.client, Feed, online=False)
+        other = Manager(self.store, self.client, Feed, online=False, event_workers=False)
         try:
             self.assertFalse(other.detail(a)["task"]["manual_paused"])
             self.assertTrue(other.detail(b)["task"]["manual_paused"])
@@ -319,7 +507,7 @@ class ServiceTests(unittest.TestCase):
         a, b = self.create(), self.create(); self.ready(a); self.ready(b)
         self.manager.action(b, "pause")
         self.manager.shutdown()
-        other = Manager(self.store, self.client, Feed, online=True)
+        other = Manager(self.store, self.client, Feed, online=True, event_workers=False)
         try:
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
@@ -333,7 +521,7 @@ class ServiceTests(unittest.TestCase):
         finally:
             other.shutdown()
 
-    def test_transient_backfill_failure_retries_and_keeps_protective_quotes(self):
+    def test_transient_history_failure_preserves_checkpoint_until_replay_commits(self):
         identifier = self.create(); self.open_position(identifier)
         rt = self.manager._get(identifier)
         self.client.clock = 201 * STEP + 1
@@ -341,15 +529,17 @@ class ServiceTests(unittest.TestCase):
         def offline():
             raise MarketDataError("temporary network reset")
         self.event("connection", {"status": "reconnecting", "message": "gap"})
+        checkpoint = rt.engine.snapshot()
         self.client.server_time = offline
         self.event("connection", {"status": "connected", "message": "quote stream recovered"})
         data = self.manager.detail(identifier)
         self.assertEqual(data["task"]["status"], "paused")
         self.assertEqual(data["task"]["pause_reason"], "connection")
         self.assertTrue(data["task"]["recovery_in_progress"])
-        # Quotes still protect a position while the Kline REST retry waits.
+        # A later live price must not jump over unprocessed history.
         self.quote(90, 201 * STEP + 2, 2)
-        self.assertIsNone(self.manager.detail(identifier)["position"])
+        self.assertEqual(rt.engine.snapshot(), checkpoint)
+        self.assertIsNotNone(self.manager.detail(identifier)["position"])
         self.client.server_time = original_clock
         rt.recovery_retry_at = 0
         self.quote(101, 201 * STEP + 3, 3)
@@ -357,6 +547,9 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(data["task"]["status"], "running")
         self.assertFalse(data["task"]["recovery_in_progress"])
         self.assertIsNone(data["pending_order"])
+        self.assertIsNone(data["position"])
+        self.assertEqual(data["trades"][-1]["exit_time_ms"], 201 * STEP + 2)
+        self.assertEqual(data["trades"][-1]["exit_fill"], 90)
         self.assertIn("recovery_retry", [e["type"] for e in data["logs"]])
 
     def test_failed_recovery_never_overrides_new_manual_pause(self):
@@ -372,12 +565,13 @@ class ServiceTests(unittest.TestCase):
         rt.recovery_retry_at = 0
         self.quote(101, 200 * STEP + 1, 1)
         data = self.manager.detail(identifier)
-        self.assertEqual(data["task"]["connection"]["status"], "connected")
         self.assertEqual(data["task"]["pause_reason"], "manual")
         self.assertEqual(data["task"]["status"], "paused")
+        self.assertTrue(data["task"]["manual_paused"])
 
-    def test_explicit_close_executes_even_when_kline_backfill_is_unavailable(self):
+    def test_explicit_close_waits_for_history_then_fills_at_its_effective_time(self):
         identifier = self.create(); self.open_position(identifier)
+        original_clock = self.client.server_time
         self.manager.action(identifier, "close")
         self.client.server_time = lambda: (_ for _ in ()).throw(MarketDataError("Kline endpoint down"))
         self.event("connection", {"status": "reconnecting", "message": "gap"})
@@ -387,9 +581,16 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(data["task"]["pause_reason"], "ending")
         self.quote(102.1, 201 * STEP + 2, 2)
         data = self.manager.detail(identifier)
+        self.assertIsNotNone(data["position"])
+        self.assertEqual(data["account"]["closed_count"], 0)
+        self.client.server_time = original_clock
+        self.manager._get(identifier).recovery_retry_at = 0
+        self.quote(102.2, 201 * STEP + 3, 3)
+        data = self.manager.detail(identifier)
         self.assertIsNone(data["position"])
         self.assertEqual(data["task"]["status"], "stopped")
         self.assertEqual(data["trades"][-1]["exit_reason"], "manual_stop")
+        self.assertEqual(data["trades"][-1]["exit_time_ms"], 201 * STEP + 2)
 
     def test_restart_network_failure_schedules_retry_and_preserves_intent(self):
         a, b = self.create(), self.create(); self.ready(a); self.ready(b)
@@ -399,12 +600,13 @@ class ServiceTests(unittest.TestCase):
         self.client.server_time = lambda: (_ for _ in ()).throw(MarketDataError("temporary startup reset"))
         retries = []
         with patch.object(Manager, "_schedule_start_retry", side_effect=lambda rt, restoring: retries.append(rt.task["id"])):
-            other = Manager(self.store, self.client, Feed, online=True)
+            other = Manager(self.store, self.client, Feed, online=True, event_workers=False)
             try:
                 deadline = time.monotonic() + 2
-                while time.monotonic() < deadline and len(retries) < 2:
+                while time.monotonic() < deadline and len(retries) < 1:
                     time.sleep(.005)
-                self.assertEqual(set(retries), {a, b})
+                # A frozen task does not request history until the user resumes.
+                self.assertEqual(set(retries), {a})
                 self.assertEqual(other.detail(a)["task"]["pause_reason"], "connection")
                 self.assertEqual(other.detail(b)["task"]["pause_reason"], "manual")
                 self.assertNotEqual(other.detail(a)["task"]["status"], "error")
@@ -467,12 +669,15 @@ class ServiceTests(unittest.TestCase):
                 entered.set(); release.wait(2)
             return real_klines(*args, **kwargs)
         self.client.klines = blocked
-        worker = threading.Thread(target=self.manager._reconcile, args=(self.manager._get(identifier),))
+        worker = threading.Thread(target=self.manager._try_reconcile, args=(self.manager._get(identifier),))
         worker.start()
         self.assertTrue(entered.wait(1))
         self.manager.action(identifier, "stop")
         release.set(); worker.join(2)
         self.assertFalse(worker.is_alive())
+        # The command was issued inside the fixed replay horizon. Discard that
+        # calculation, then retry with the now-recorded command in event order.
+        self.manager._reconcile(self.manager._get(identifier))
         self.assertEqual(self.manager.detail(identifier)["task"]["status"], "stopped")
         self.assertEqual(self.manager.feeds, {})
         self.manager._attach(self.manager._get(identifier))
@@ -506,9 +711,9 @@ class ServiceTests(unittest.TestCase):
         self.open_position(identifier)
         rt = self.manager._get(identifier)
         count = rt.engine.state["bar_count"]
+        self.manager.action(identifier, "close")
         self.client.bars += [bar(200), bar(201)]
         self.client.clock = 202 * STEP + 1
-        self.manager.action(identifier, "close")
         self.quote(102.1, 201 * STEP + 2, 2)
         deadline = time.monotonic() + 1
         while time.monotonic() < deadline and not (rt.partial and rt.partial.get("context_only")):
@@ -596,9 +801,9 @@ class ServiceTests(unittest.TestCase):
                 entered.set(); release.wait(2)
             return original_klines(*args, **kwargs)
         self.client.bars += [bar(200), bar(201)]
-        self.client.clock = 202 * STEP + 1
         self.client.klines = blocked
         self.manager.action(identifier, "close")
+        self.client.clock = 202 * STEP + 1
         self.quote(102.1, 201 * STEP + 2, 2)
         self.assertTrue(entered.wait(1))
         rt = self.manager._get(identifier)

@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 from collections import deque
 from decimal import Decimal, InvalidOperation
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 
 INTERVALS = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h",
@@ -55,10 +55,12 @@ class _RequestWeightBudget:
         self._blocked_until = 0.0
         self._lock = threading.Lock()
 
-    def acquire(self, weight: int) -> None:
+    def acquire(self, weight: int, stop_event=None) -> None:
         if not isinstance(weight, int) or isinstance(weight, bool) or not 0 < weight <= self.capacity:
             raise ValueError("request weight exceeds available budget")
         while True:
+            if stop_event is not None and stop_event.is_set():
+                raise MarketDataError("historical market request cancelled")
             with self._lock:
                 now = self._clock()
                 while self._requests and self._requests[0][0] <= now - self.window_seconds:
@@ -70,7 +72,12 @@ class _RequestWeightBudget:
                 delay = max(0.0, self._blocked_until - now)
                 if self._used + weight > self.capacity:
                     delay = max(delay, self._requests[0][0] + self.window_seconds - now)
-            self._wait(min(max(delay, 0.001), 1.0))
+            delay = min(max(delay, 0.001), 1.0)
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    raise MarketDataError("historical market request cancelled")
+            else:
+                self._wait(delay)
 
     def defer(self, seconds: float) -> None:
         """Apply an exchange 429 Retry-After cooldown to every local client."""
@@ -206,7 +213,9 @@ class BinancePublicClient:
         self._symbols_expiry = 0.0
         self._cache_lock = threading.Lock()
 
-    def _get(self, path: str, params: Optional[Dict[str, Any]] = None) -> Any:
+    def _get(self, path: str, params: Optional[Dict[str, Any]] = None, stop_event=None) -> Any:
+        if stop_event is not None and stop_event.is_set():
+            raise MarketDataError("historical market request cancelled")
         url = REST_URL + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -214,10 +223,15 @@ class BinancePublicClient:
         # Conservative klines cost covers every allowed limit, including warmup.
         weight = (20 if path == "/fapi/v1/aggTrades" else
                   1 if path in ("/fapi/v1/time", "/fapi/v1/exchangeInfo") else 10)
-        _REQUEST_WEIGHT_BUDGET.acquire(weight)
+        if stop_event is None:
+            _REQUEST_WEIGHT_BUDGET.acquire(weight)
+        else:
+            _REQUEST_WEIGHT_BUDGET.acquire(weight, stop_event=stop_event)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
+            if stop_event is not None and stop_event.is_set():
+                raise MarketDataError("historical market request cancelled")
             if len(raw) > _MAX_RESPONSE_BYTES:
                 raise MarketDataError("public market response exceeds size limit")
             data = json.loads(raw)
@@ -336,33 +350,131 @@ class BinancePublicClient:
         return candles
 
     def agg_trades(self, symbol: str, from_id: Optional[int] = None,
-                   limit: int = 1000) -> List[Dict[str, Any]]:
+                   limit: int = 1000, start_ms: Optional[int] = None,
+                   end_ms: Optional[int] = None, stop_event=None) -> List[Dict[str, Any]]:
         """Return real aggregate trades, never prices synthesized from OHLC."""
         params = {"symbol": _symbol(symbol), "limit": _integer(limit, "limit")}
         if not 1 <= params["limit"] <= 1000:
             raise MarketDataError("aggregate trade limit must be 1..1000")
         if from_id is not None:
             params["fromId"] = _integer(from_id, "from_id")
-        data = self._get("/fapi/v1/aggTrades", params)
+        if start_ms is not None or end_ms is not None:
+            if from_id is not None or start_ms is None or end_ms is None:
+                raise MarketDataError("use either from_id or a complete aggregate trade time window")
+            params["startTime"] = _integer(start_ms, "start_ms")
+            params["endTime"] = _integer(end_ms, "end_ms")
+            if not 0 <= params["endTime"] - params["startTime"] < 3_600_000:
+                raise MarketDataError("aggregate trade time window must be ordered and shorter than one hour")
+        data = (self._get("/fapi/v1/aggTrades", params) if stop_event is None else
+                self._get("/fapi/v1/aggTrades", params, stop_event=stop_event))
         if not isinstance(data, list):
             raise MarketDataError("aggregate trades response must be an array")
+        if len(data) > params["limit"]:
+            raise MarketDataError("aggregate trades response exceeds requested page size")
         received_ms = int(time.time() * 1000)
         quotes = []
-        previous = -1
+        previous, previous_time = -1, -1
         try:
             for row in data:
                 trade_id = _integer(row["a"], "trade_id")
                 if trade_id <= previous:
                     raise MarketDataError("aggregate trades must be ordered and unique")
                 timestamp_ms = _integer(row["T"], "timestamp_ms")
+                if timestamp_ms < previous_time:
+                    raise MarketDataError("aggregate trade timestamps must not move backwards")
+                if start_ms is not None and not params["startTime"] <= timestamp_ms <= params["endTime"]:
+                    raise MarketDataError("aggregate trade is outside the requested time window")
                 quotes.append({"price": _decimal(row["p"], "price"),
                                "timestamp_ms": timestamp_ms, "event_time_ms": timestamp_ms,
                                "trade_id": trade_id, "received_ms": received_ms,
                                "source": "rest_agg_trades"})
                 previous = trade_id
+                previous_time = timestamp_ms
         except (KeyError, TypeError) as exc:
             raise MarketDataError("incomplete aggregate trade data") from exc
         return quotes
+
+    def iter_agg_trades(self, symbol: str, start_ms: int, end_ms: int,
+                        after_id: Optional[int] = None, stop_event=None) -> Iterator[Dict[str, Any]]:
+        """Stream a complete inclusive historical range in aggregate-trade order.
+
+        ``after_id`` is the last accepted aggregate-trade ID; subsequent trades
+        at the same millisecond remain eligible. A time-only start is located
+        in sub-hour windows, then its predecessor is checked before replay.
+        All following pages must be contiguous, through the cutoff or the
+        captured latest ID. An unavailable page must fail rather than silently
+        skip prices. Callers must replay on a copy and commit only on success.
+        """
+        symbol = _symbol(symbol)
+        start_ms, end_ms = _integer(start_ms, "start_ms"), _integer(end_ms, "end_ms")
+        if start_ms > end_ms:
+            raise MarketDataError("start_ms must not exceed end_ms")
+        if after_id is not None:
+            after_id = _integer(after_id, "after_id")
+
+        def check_cancelled():
+            if stop_event is not None and stop_event.is_set():
+                raise MarketDataError("historical market request cancelled")
+
+        def fetch(**options):
+            check_cancelled()
+            result = self.agg_trades(symbol, stop_event=stop_event, **options)
+            check_cancelled()
+            return result
+
+        latest = fetch(limit=1)
+        if len(latest) != 1:
+            raise MarketDataError("cannot establish aggregate trade history endpoint")
+        latest_id, latest_time = latest[0]["trade_id"], latest[0]["timestamp_ms"]
+        if after_id is not None and after_id > latest_id:
+            raise MarketDataError("saved aggregate trade cursor exceeds exchange history")
+        if latest_time < start_ms or after_id == latest_id:
+            return
+
+        cursor = after_id + 1 if after_id is not None else None
+        batch = None
+        previous_time = -1
+        if cursor is None:
+            window_start = start_ms
+            while window_start <= end_ms:
+                window_end = min(window_start + 3_600_000 - 1, end_ms)
+                batch = fetch(start_ms=window_start, end_ms=window_end)
+                if batch:
+                    break
+                window_start = window_end + 1
+            if not batch:
+                # Without an ID anchor, an empty historical range cannot be
+                # distinguished from silently unavailable exchange history.
+                raise MarketDataError("cannot verify empty aggregate trade history without an ID anchor")
+            cursor = batch[0]["trade_id"]
+            if cursor:
+                predecessor = fetch(from_id=cursor - 1, limit=1)
+                if (len(predecessor) != 1 or predecessor[0]["trade_id"] != cursor - 1
+                        or predecessor[0]["timestamp_ms"] >= start_ms):
+                    raise MarketDataError("cannot verify the beginning of aggregate trade history")
+                previous_time = predecessor[0]["timestamp_ms"]
+
+        while cursor <= latest_id:
+            if batch is None:
+                batch = fetch(from_id=cursor)
+            if not batch:
+                raise MarketDataError("aggregate trade history ended before its verified endpoint")
+            for quote in batch:
+                check_cancelled()
+                if quote["trade_id"] != cursor:
+                    raise MarketDataError("aggregate trade history ID gap: expected {}, received {}".format(
+                        cursor, quote["trade_id"]))
+                if quote["timestamp_ms"] < previous_time:
+                    raise MarketDataError("aggregate trade history timestamps moved backwards")
+                if cursor > latest_id or quote["timestamp_ms"] > end_ms:
+                    return
+                previous_time = quote["timestamp_ms"]
+                cursor += 1
+                if quote["timestamp_ms"] >= start_ms:
+                    yield dict(quote, historical=True)
+                if cursor > latest_id:
+                    return
+            batch = None
 
 
 class MarketFeed:
@@ -531,7 +643,7 @@ class MarketFeed:
                     if self._stop.is_set():
                         break
                     last_id = seed[-1]["trade_id"]
-                    self._connection("connected", "REST真实逐笔成交轮询（至少5秒，按公开接口限流调整）；重连旧价不补成交",
+                    self._connection("connected", "REST真实逐笔成交轮询（至少5秒，按公开接口限流调整）；缺口由账户历史回放补算",
                                      self._has_connected, source="rest_agg_trades")
                     self._has_connected = True
                     for event in bars:
@@ -571,7 +683,7 @@ class MarketFeed:
                 if self._stop.is_set():
                     break
                 LOGGER.warning("REST market stream %s %s failed: %s", self.symbol, self.interval, exc)
-                self._connection("reconnecting", "REST行情缺口，{}秒后重新同步；旧价不补成交：{}".format(
+                self._connection("reconnecting", "REST行情缺口，{}秒后重新同步并补算账户：{}".format(
                     int(retry_delay), str(exc)[:200]), source="rest_agg_trades")
                 last_id = None
                 if self._stop.wait(retry_delay):

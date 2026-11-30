@@ -267,6 +267,144 @@ class RestTests(unittest.TestCase):
             self.assertEqual(self.client.symbols()[0]["symbol"], "币安人生USDT")
 
 
+class HistoricalTradeTests(unittest.TestCase):
+    """Replay needs full price order, including page and millisecond edges."""
+
+    def setUp(self):
+        self.client = BinancePublicClient()
+
+    @staticmethod
+    def row(identifier, stamp, price="100.00001"):
+        return {"a": identifier, "T": stamp, "p": price}
+
+    def test_time_queries_are_subhour_and_never_mix_an_id_cursor(self):
+        with patch.object(self.client, "_get", return_value=[self.row(1, 0)]) as get:
+            self.client.agg_trades("BTCUSDT", start_ms=0, end_ms=3_599_999)
+        get.assert_called_once_with("/fapi/v1/aggTrades", {
+            "symbol": "BTCUSDT", "limit": 1000, "startTime": 0, "endTime": 3_599_999})
+        for options in [dict(start_ms=0), dict(end_ms=1), dict(start_ms=1, end_ms=0),
+                        dict(start_ms=0, end_ms=3_600_000),
+                        dict(from_id=1, start_ms=0, end_ms=1)]:
+            with self.subTest(options=options), self.assertRaises(MarketDataError):
+                self.client.agg_trades("BTCUSDT", **options)
+
+    def test_time_regressions_out_of_window_and_oversized_pages_are_rejected(self):
+        for rows, options in [([self.row(1, 2), self.row(2, 1)], {}),
+                              ([self.row(1, 0)], dict(start_ms=1, end_ms=2)),
+                              ([self.row(1, 1), self.row(2, 2)], dict(limit=1))]:
+            with self.subTest(rows=rows), patch.object(self.client, "_get", return_value=rows):
+                with self.assertRaises(MarketDataError):
+                    self.client.agg_trades("BTCUSDT", **options)
+
+    def test_anchor_pages_include_later_trades_at_same_millisecond_and_stop_at_cutoff(self):
+        responses = [[self.row(15, 500)],
+                     [self.row(11, 100), self.row(12, 100)],
+                     [self.row(13, 200), self.row(14, 201), self.row(15, 500)]]
+        with patch.object(self.client, "_get", side_effect=responses) as get:
+            quotes = list(self.client.iter_agg_trades("BTCUSDT", 100, 200, after_id=10))
+        self.assertEqual([q["trade_id"] for q in quotes], [11, 12, 13])
+        self.assertEqual([q["timestamp_ms"] for q in quotes], [100, 100, 200])
+        self.assertTrue(all(q["historical"] and q["price"] == "100.00001" for q in quotes))
+        self.assertEqual([call.args[1].get("fromId") for call in get.call_args_list], [None, 11, 13])
+        # A saved replay cutoff can be later than the last accepted trade.
+        # Earlier IDs are still validated, but not emitted a second time.
+        responses = [[self.row(15, 500)],
+                     [self.row(11, 98), self.row(12, 99)],
+                     [self.row(13, 100), self.row(14, 200), self.row(15, 500)]]
+        with patch.object(self.client, "_get", side_effect=responses):
+            quotes = list(self.client.iter_agg_trades("BTCUSDT", 100, 200, after_id=10))
+        self.assertEqual([q["trade_id"] for q in quotes], [13, 14])
+
+    def test_time_seed_skips_empty_hour_and_checks_its_predecessor(self):
+        start, end = 10, 3_600_030
+        responses = [[self.row(8, end + 100)], [],
+                     [self.row(5, 3_600_012), self.row(6, 3_600_014)],
+                     [self.row(4, start - 1)],
+                     [self.row(7, end), self.row(8, end + 100)]]
+        with patch.object(self.client, "_get", side_effect=responses) as get:
+            quotes = list(self.client.iter_agg_trades("BTCUSDT", start, end))
+        self.assertEqual([q["trade_id"] for q in quotes], [5, 6, 7])
+        params = [call.args[1] for call in get.call_args_list]
+        self.assertEqual((params[1]["startTime"], params[1]["endTime"]), (10, 3_600_009))
+        self.assertEqual((params[2]["startTime"], params[2]["endTime"]), (3_600_010, end))
+        self.assertEqual(params[3]["fromId"], 4)
+        self.assertEqual(params[4]["fromId"], 7)
+
+    def test_one_thousand_same_millisecond_trades_do_not_skip_page_boundary(self):
+        first = [self.row(i, 100) for i in range(1000)]
+        responses = [[self.row(1001, 101)], first,
+                     [self.row(1000, 100), self.row(1001, 101)]]
+        with patch.object(self.client, "_get", side_effect=responses) as get:
+            quotes = list(self.client.iter_agg_trades("BTCUSDT", 100, 100))
+        self.assertEqual([q["trade_id"] for q in quotes], list(range(1001)))
+        self.assertEqual(get.call_args_list[-1].args[1]["fromId"], 1000)
+
+    def test_missing_ids_duplicate_pages_and_time_regression_fail_instead_of_skipping(self):
+        pages = [
+            [[self.row(15, 500)], [self.row(12, 100)]],
+            [[self.row(15, 500)], [self.row(11, 100), self.row(13, 101)]],
+            [[self.row(15, 500)], [self.row(11, 100)], [self.row(11, 100)]],
+            [[self.row(15, 500)], [self.row(11, 100)], [self.row(12, 99)]],
+            [[self.row(15, 500)], []],
+        ]
+        for responses in pages:
+            with self.subTest(responses=responses), patch.object(self.client, "_get", side_effect=responses):
+                with self.assertRaises(MarketDataError):
+                    list(self.client.iter_agg_trades("BTCUSDT", 100, 200, after_id=10))
+
+    def test_missing_time_seed_predecessor_and_unverifiable_empty_history_fail(self):
+        pages = [
+            [[self.row(15, 500)], [self.row(11, 100)], []],
+            [[self.row(15, 500)], [self.row(11, 100)], [self.row(10, 100)]],
+            [[self.row(15, 500)], []],
+            [[]],
+        ]
+        for responses in pages:
+            with self.subTest(responses=responses), patch.object(self.client, "_get", side_effect=responses):
+                with self.assertRaises(MarketDataError):
+                    list(self.client.iter_agg_trades("BTCUSDT", 100, 200))
+
+    def test_verified_latest_id_makes_short_final_page_and_empty_new_range_complete(self):
+        with patch.object(self.client, "_get", side_effect=[
+                [self.row(12, 150)], [self.row(11, 100), self.row(12, 150)]]) as get:
+            quotes = list(self.client.iter_agg_trades("BTCUSDT", 100, 200, after_id=10))
+        self.assertEqual([q["trade_id"] for q in quotes], [11, 12])
+        self.assertEqual(get.call_count, 2)
+        for options in [dict(start_ms=151, end_ms=200),
+                        dict(start_ms=150, end_ms=200, after_id=12)]:
+            with patch.object(self.client, "_get", return_value=[self.row(12, 150)]) as get:
+                self.assertEqual(list(self.client.iter_agg_trades("BTCUSDT", **options)), [])
+            self.assertEqual(get.call_count, 1)
+        with patch.object(self.client, "_get", return_value=[self.row(12, 150)]):
+            with self.assertRaises(MarketDataError):
+                list(self.client.iter_agg_trades("BTCUSDT", 150, 200, after_id=13))
+
+    def test_cancellation_interrupts_stream_and_shared_budget_wait_without_extra_requests(self):
+        stopped = threading.Event()
+        stopped.set()
+        with patch.object(self.client, "_get") as get:
+            with self.assertRaisesRegex(MarketDataError, "cancelled"):
+                list(self.client.iter_agg_trades("BTCUSDT", 100, 200, stop_event=stopped))
+        get.assert_not_called()
+        stopped.clear()
+        responses = [[self.row(12, 150)], [self.row(11, 100), self.row(12, 150)]]
+        with patch.object(self.client, "_get", side_effect=responses) as get:
+            quotes = self.client.iter_agg_trades("BTCUSDT", 100, 200, after_id=10, stop_event=stopped)
+            self.assertEqual(next(quotes)["trade_id"], 11)
+            stopped.set()
+            with self.assertRaisesRegex(MarketDataError, "cancelled"):
+                next(quotes)
+        self.assertEqual(get.call_count, 2)
+        stop_during_wait = unittest.mock.Mock()
+        stop_during_wait.is_set.return_value = False
+        stop_during_wait.wait.return_value = True
+        budget = _RequestWeightBudget(1, 60)
+        budget.acquire(1)
+        with self.assertRaisesRegex(MarketDataError, "cancelled"):
+            budget.acquire(1, stop_event=stop_during_wait)
+        stop_during_wait.wait.assert_called_once()
+
+
 class ImmediateEvent:
     """A real stop flag, with retry waits recorded rather than slept in tests."""
     def __init__(self):
