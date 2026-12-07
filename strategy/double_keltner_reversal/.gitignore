@@ -8,6 +8,7 @@ __pycache__/
 !/1h/**/*.py
 !/1h/request*.json
 !/1h/*/request.json
+!/1h/*/monthly_equity.template.html
 /1h/**/data/
 /1h/**/cases/
 /1h/**/symbols/

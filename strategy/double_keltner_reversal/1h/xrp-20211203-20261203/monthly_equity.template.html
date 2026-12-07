@@ -1,0 +1,399 @@
+<div class="monthly-equity">
+  <style>
+    .monthly-equity {
+      min-width: 0;
+      color: var(--ink, #172535);
+      font-variant-numeric: tabular-nums;
+    }
+    .monthly-equity .equity-controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .monthly-equity .equity-controls button {
+      border: 1px solid var(--rule-strong, #cbd5e1);
+      border-radius: 5px;
+      padding: 5px 9px;
+      color: inherit;
+      background: var(--surface, #fff);
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+    }
+    .monthly-equity .equity-controls button:hover:enabled {
+      border-color: var(--accent, #2457d6);
+      background: var(--accent-soft, #eaf0fd);
+    }
+    .monthly-equity .equity-controls button:disabled {
+      opacity: .48;
+      cursor: default;
+    }
+    .monthly-equity :is(button, .equity-table):focus-visible {
+      outline: 2px solid var(--accent, #2457d6);
+      outline-offset: 2px;
+    }
+    .monthly-equity .equity-hint,
+    .monthly-equity .equity-range {
+      color: var(--muted, #526174);
+      font-size: 12px;
+    }
+    .monthly-equity .equity-hint { margin: 8px 0; }
+    .monthly-equity .equity-range { margin-left: auto; }
+    .monthly-equity .equity-plot {
+      position: relative;
+      min-width: 0;
+      overflow: hidden;
+      background: var(--surface, #fff);
+      border: 1px solid var(--rule, #e2e8f0);
+      border-radius: 6px;
+    }
+    .monthly-equity .equity-plot > svg {
+      display: block;
+      width: 100%;
+      height: clamp(216px, 35vw, 340px);
+      cursor: crosshair;
+      touch-action: pan-y pinch-zoom;
+      user-select: none;
+    }
+    .monthly-equity .equity-plot > svg > * { pointer-events: none; }
+    .monthly-equity .equity-plot > svg[data-pannable] { cursor: grab; }
+    .monthly-equity .equity-plot > svg[data-dragging] { cursor: grabbing; }
+    .monthly-equity .equity-grid {
+      stroke: var(--rule, #e2e8f0);
+      stroke-width: 1;
+    }
+    .monthly-equity .equity-label {
+      fill: var(--muted, #526174);
+      font-size: 11px;
+    }
+    .monthly-equity .equity-curve {
+      fill: none;
+      stroke: var(--accent, #2457d6);
+      stroke-width: 2.4;
+      stroke-linejoin: round;
+    }
+    .monthly-equity .equity-crosshair {
+      stroke: var(--accent, #2457d6);
+      stroke-width: 1;
+      stroke-dasharray: 3 3;
+      opacity: .7;
+    }
+    .monthly-equity .equity-point {
+      fill: var(--surface, #fff);
+      stroke: var(--accent, #2457d6);
+      stroke-width: 2;
+    }
+    .monthly-equity .equity-readout {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 16px;
+      margin: 9px 0 12px;
+      color: var(--secondary, #334155);
+      font-size: 13px;
+    }
+    .monthly-equity .equity-readout strong { color: var(--ink, #172535); }
+    .monthly-equity .equity-table {
+      max-height: 16rem;
+      overflow: auto;
+      border: 1px solid var(--rule, #e2e8f0);
+      border-radius: 6px;
+    }
+    .monthly-equity .equity-table table {
+      width: 100%;
+      margin: 0;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 13px;
+    }
+    .monthly-equity .equity-table :is(th, td) {
+      padding: 7px 10px;
+      text-align: right;
+      white-space: nowrap;
+      border-bottom: 1px solid var(--rule, #e2e8f0);
+    }
+    .monthly-equity .equity-table tr :first-child { text-align: left; }
+    .monthly-equity .equity-table thead th {
+      position: sticky;
+      z-index: 1;
+      top: 0;
+      background: var(--sunk, #f6f7f9);
+    }
+    .monthly-equity .equity-table tbody th { font-weight: 400; }
+    .monthly-equity .equity-table tbody tr:last-child > * { border-bottom: 0; }
+    .monthly-equity .equity-table tbody tr[data-selected] > * {
+      background: var(--accent-soft, #eaf0fd);
+    }
+    .monthly-equity .equity-change-positive { color: var(--good, #13834b); }
+    .monthly-equity .equity-change-negative { color: var(--bad, #c4321f); }
+    @media (max-width: 480px) {
+      .monthly-equity .equity-range { width: 100%; margin-left: 0; }
+      .monthly-equity .equity-table :is(th, td) { padding-inline: 7px; }
+    }
+  </style>
+  <div class="equity-controls" role="group" aria-label="账户资金曲线范围">
+    <button type="button" data-control="zoom-in" aria-label="放大时间轴">放大</button>
+    <button type="button" data-control="zoom-out" aria-label="缩小时间轴">缩小</button>
+    <button type="button" data-control="earlier" aria-label="向前查看较早月份">←</button>
+    <button type="button" data-control="later" aria-label="向后查看较晚月份">→</button>
+    <button type="button" data-control="reset">恢复全区间</button>
+    <span class="equity-range" aria-live="polite"></span>
+  </div>
+  <p class="equity-hint">按住 Ctrl 或 ⌘ 滚动可缩放，拖动可浏览更早或更晚的月份。</p>
+  <div class="equity-plot">
+    <svg role="img" aria-label="按月账户权益曲线"></svg>
+  </div>
+  <div class="equity-readout" aria-label="所选月份资金数据"></div>
+  <div class="equity-table" tabindex="0" role="region" aria-label="逐月资金明细，可滚动查看">
+    <table>
+      <thead><tr><th scope="col">月份（UTC）</th><th scope="col">期末权益</th><th scope="col">当月盈亏</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <script>
+    (() => {
+      const panel = document.currentScript.closest('.monthly-equity');
+      const {currency, months, initial} = __EQUITY_DATA_JSON__;
+      if (!months.length) return;
+
+      const plot = panel.querySelector('svg');
+      const rangeLabel = panel.querySelector('.equity-range');
+      const readout = panel.querySelector('.equity-readout');
+      const body = panel.querySelector('tbody');
+      const buttons = Object.fromEntries(
+        Array.from(panel.querySelectorAll('[data-control]'), button => [button.dataset.control, button])
+      );
+      const namespace = 'http://www.w3.org/2000/svg';
+      const money = new Intl.NumberFormat('zh-CN', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+      const signedMoney = new Intl.NumberFormat('zh-CN', {
+        minimumFractionDigits: 2, maximumFractionDigits: 2, signDisplay: 'exceptZero',
+      });
+      const axisMoney = new Intl.NumberFormat('zh-CN', {maximumFractionDigits: 2});
+      const last = months.length - 1;
+      const minimumSpan = Math.min(3, last);
+      const amount = value => money.format(value) + ' ' + currency;
+      const change = value => signedMoney.format(value) + ' ' + currency;
+      const clamp = (number, min, max) => Math.min(max, Math.max(min, number));
+      const signClass = value => value < 0 ? 'equity-change-negative' : value > 0 ? 'equity-change-positive' : '';
+      let begin = 0;
+      let span = last;
+      let selected = last;
+      let active = null;
+      let drag = null;
+      let geometry = null;
+
+      const rows = months.map(point => {
+        const row = body.insertRow();
+        const month = document.createElement('th');
+        month.scope = 'row';
+        month.textContent = point.month;
+        row.append(month);
+        row.insertCell().textContent = amount(point.equity);
+        const delta = row.insertCell();
+        delta.className = signClass(point.pnl);
+        delta.textContent = change(point.pnl);
+        return row;
+      });
+
+      function svgNode(tag, attributes, label) {
+        const node = document.createElementNS(namespace, tag);
+        for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+        if (label !== undefined) node.textContent = label;
+        return node;
+      }
+
+      function showPoint(index) {
+        const {month, equity, pnl} = months[index];
+        const date = document.createElement('strong');
+        date.textContent = month + '（UTC）';
+        const equityText = document.createElement('span');
+        equityText.textContent = '期末权益 ' + amount(equity);
+        const pnlText = document.createElement('span');
+        pnlText.className = signClass(pnl);
+        pnlText.textContent = '当月盈亏 ' + change(pnl);
+        readout.replaceChildren(date, equityText, pnlText);
+      }
+
+      function draw() {
+        const width = plot.clientWidth;
+        const height = plot.clientHeight;
+        if (width < 160 || height < 100) return;
+        const end = begin + span;
+        const left = width < 380 ? 58 : 76;
+        const top = 16;
+        const bottom = height - 30;
+        const plotWidth = width - left - 18;
+        geometry = {left, plotWidth};
+        const startIndex = Math.floor(begin);
+        const endIndex = Math.ceil(end);
+        const windowed = months.slice(startIndex, endIndex + 1);
+        const values = windowed.map(point => point.equity);
+        if (begin === 0 && !span) values.push(initial);
+        const low = Math.min(...values);
+        const high = Math.max(...values);
+        const padding = Math.max((high - low) * .08, Math.abs(high) * .001, .01);
+        const minY = low - padding;
+        const maxY = high + padding;
+        const toX = index => left + (index - begin) / (span || 1) * plotWidth;
+        const toY = value => top + (maxY - value) / (maxY - minY) * (bottom - top);
+        const view = document.createDocumentFragment();
+        plot.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+        for (let tick = 0; tick <= 4; tick++) {
+          const value = minY + (maxY - minY) * tick / 4;
+          const y = toY(value);
+          view.append(
+            svgNode('line', {x1: left, y1: y, x2: left + plotWidth, y2: y, class: 'equity-grid'}),
+            svgNode('text', {x: left - 7, y: y + 4, 'text-anchor': 'end', class: 'equity-label'}, axisMoney.format(value))
+          );
+        }
+        const labelCount = Math.max(2, Math.floor(plotWidth / 80));
+        const visibleFirst = Math.ceil(begin);
+        const visibleLast = Math.floor(end);
+        const indexStep = Math.max(1, Math.ceil((visibleLast - visibleFirst) / (labelCount - 1)));
+        for (let index = visibleFirst; index <= visibleLast; index += indexStep) {
+          const x = clamp(toX(index), left + 24, left + plotWidth - 24);
+          view.append(svgNode('text', {
+            x, y: bottom + 19, 'text-anchor': 'middle', class: 'equity-label',
+          }, months[index].month));
+        }
+        // A nested SVG clips the partially visible intervals at the plot edges.
+        const lineLayer = svgNode('svg', {
+          x: left, y: top, width: plotWidth, height: bottom - top + 1, overflow: 'hidden',
+        });
+        const coordinates = windowed.map((point, offset) =>
+          (toX(startIndex + offset) - left) + ',' + (toY(point.equity) - top)
+        );
+        lineLayer.append(svgNode('polyline', {points: coordinates.join(' '), class: 'equity-curve'}));
+        view.append(lineLayer);
+
+        const pointIndex = active ?? selected;
+        if (pointIndex >= begin && pointIndex <= end) {
+          const x = toX(pointIndex);
+          const y = toY(months[pointIndex].equity);
+          view.append(
+            svgNode('line', {x1: x, y1: top, x2: x, y2: bottom, class: 'equity-crosshair'}),
+            svgNode('circle', {cx: x, cy: y, r: 4, class: 'equity-point'})
+          );
+        }
+        plot.replaceChildren(view);
+        plot.toggleAttribute('data-pannable', span < last);
+        showPoint(pointIndex);
+      }
+
+      function describeWindow() {
+        const firstMonth = months[Math.ceil(begin)].month;
+        const lastMonth = months[Math.floor(begin + span)].month;
+        rangeLabel.textContent = firstMonth + ' 至 ' + lastMonth;
+        buttons['zoom-in'].disabled = span <= minimumSpan;
+        buttons['zoom-out'].disabled = span >= last;
+        buttons.earlier.disabled = begin < .001;
+        buttons.later.disabled = begin + span >= last - .001;
+        buttons.reset.disabled = span >= last;
+      }
+
+      function showWindow(start, width) {
+        begin = clamp(start, 0, last - width);
+        span = width;
+        active = null;
+        if (selected < begin || selected > begin + span) {
+          selectPoint(clamp(selected, Math.ceil(begin), Math.floor(begin + span)));
+        }
+        draw();
+      }
+
+      function zoom(factor, anchor) {
+        const newSpan = clamp(span * factor, minimumSpan, last);
+        if (newSpan === span) return false;
+        showWindow(begin + (span - newSpan) * anchor, newSpan);
+        describeWindow();
+        return true;
+      }
+
+      function fraction(clientX) {
+        const x = clientX - plot.getBoundingClientRect().left;
+        return clamp((x - geometry.left) / geometry.plotWidth, 0, 1);
+      }
+
+      function indexAt(clientX) {
+        return clamp(Math.round(begin + fraction(clientX) * span), Math.ceil(begin), Math.floor(begin + span));
+      }
+
+      function selectPoint(index) {
+        rows[selected].removeAttribute('data-selected');
+        selected = index;
+        rows[selected].setAttribute('data-selected', '');
+      }
+
+      buttons['zoom-in'].addEventListener('click', () => zoom(.7, .5));
+      buttons['zoom-out'].addEventListener('click', () => zoom(1 / .7, .5));
+      buttons.earlier.addEventListener('click', () => {
+        showWindow(begin - span * .35, span);
+        describeWindow();
+      });
+      buttons.later.addEventListener('click', () => {
+        showWindow(begin + span * .35, span);
+        describeWindow();
+      });
+      buttons.reset.addEventListener('click', () => {
+        selectPoint(last);
+        showWindow(0, last);
+        describeWindow();
+      });
+      plot.addEventListener('wheel', event => {
+        if (!geometry || !(event.ctrlKey || event.metaKey) || !event.deltaY) return;
+        if (zoom(event.deltaY < 0 ? .82 : 1 / .82, fraction(event.clientX))) event.preventDefault();
+      }, {passive: false});
+
+      plot.addEventListener('pointerdown', event => {
+        if (event.button !== 0 || !geometry || drag) return;
+        drag = {id: event.pointerId, x: event.clientX, y: event.clientY, begin, moved: false};
+      });
+      plot.addEventListener('pointermove', event => {
+        if (!geometry) return;
+        if (drag?.id === event.pointerId) {
+          const dx = event.clientX - drag.x;
+          if (!drag.moved && Math.abs(dx) >= 5 && Math.abs(dx) > Math.abs(event.clientY - drag.y)) {
+            drag.moved = true;
+            if (span < last) {
+              plot.setPointerCapture(event.pointerId);
+              plot.setAttribute('data-dragging', '');
+            }
+          }
+          if (drag.moved && span < last) {
+            showWindow(drag.begin - dx / geometry.plotWidth * span, span);
+            return;
+          }
+        }
+        const index = indexAt(event.clientX);
+        if (index !== active) {
+          active = index;
+          draw();
+        }
+      });
+      function stopDragging(event) {
+        if (drag?.id !== event.pointerId) return;
+        if (!drag.moved && event.type === 'pointerup') selectPoint(indexAt(event.clientX));
+        drag = null;
+        active = null;
+        plot.removeAttribute('data-dragging');
+        draw();
+        describeWindow();
+      }
+      plot.addEventListener('pointerup', stopDragging);
+      plot.addEventListener('pointercancel', stopDragging);
+      plot.addEventListener('lostpointercapture', stopDragging);
+      plot.addEventListener('pointerleave', () => {
+        if (drag && plot.hasPointerCapture(drag.id)) return;
+        drag = null;
+        active = null;
+        draw();
+      });
+
+      selectPoint(last);
+      describeWindow();
+      new ResizeObserver(draw).observe(plot);
+      draw();
+    })();
+  </script>
+</div>
