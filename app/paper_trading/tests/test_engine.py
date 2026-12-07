@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
-from engine import PaperEngine, validate_config, validate_manual, INTERVAL_MS
+from engine import KELTNER_STRATEGY_ID, PaperEngine, validate_config, validate_manual, INTERVAL_MS
 
 
 STEP = INTERVAL_MS["4h"]
@@ -83,6 +83,45 @@ def fake_position(engine, side=1, mode="rr15", activated=False):
     engine.on_quote(100, 200 * STEP, "open")
     engine.state["position"]["trail_active"] = activated
     return engine.state["position"]
+
+
+class KeltnerEntryTests(unittest.TestCase):
+    def test_key_candle_draws_stop_from_extreme_and_waits_for_quote(self):
+        cfg = config("code")
+        cfg["strategy"] = {"kind": "code", "id": KELTNER_STRATEGY_ID,
+                           "params": {"max_adverse_di_points": 10, "adx_enabled": True}}
+        for side in (1, -1):
+            with self.subTest(side=side):
+                engine = boot(cfg)
+                current = {"kc_outer_lower": 95, "kc_outer_upper": 105, "kc_inner_lower": 98,
+                           "kc_inner_upper": 102, "dmi_plus": 20, "dmi_minus": 20, "adx": 45}
+                engine._indicators_for = lambda _bar: (dict(current), {})
+
+                def process(index, opened, closed, low, high):
+                    if side == -1:
+                        opened, closed, low, high = 200-opened, 200-closed, 200-high, 200-low
+                    return engine.on_bar(candle(index, closed, opened, high, low), (index + 1) * STEP)
+
+                process(200, 94, 93, 90, 95)  # Arm beyond the blue rail.
+                rejected = process(201, 98, 99, 97, 100)  # ADX exactly 45 is excluded.
+                self.assertEqual([event["type"] for event in rejected], ["entry_filtered"])
+                self.assertIsNone(engine.state["setup"])
+                current.update(adx=44, dmi_plus=20 - 5 * side, dmi_minus=20 + 5 * side)
+                self.assertEqual(process(202, 98, 99, 97, 100), [])
+                process(203, 94, 93, 90, 95)
+                events = process(204, 98, 99, 97, 100)  # Directional DI gap exactly −10 passes.
+                self.assertEqual([event["type"] for event in events], ["entry_signal"])
+                order = engine.state["pending_order"]
+                self.assertEqual(order["exit_model"], "fixed_1r")
+                self.assertEqual(order["initial_stop"], 100 - side * 10)
+                self.assertEqual(order["target"], 100 + side * 8)
+                self.assertEqual(order["audit"]["di_gap"], -10)
+                self.assertIsNone(engine.state["position"])
+                resumed = PaperEngine(cfg, json.loads(json.dumps(engine.snapshot())))
+                resumed.on_quote(100 - side, 205 * STEP + 1, "entry")
+                self.assertIsNotNone(resumed.state["position"])
+                resumed.on_quote(100 + side * 9, 205 * STEP + 2, "target")
+                self.assertEqual(resumed.state["trades"][-1]["exit_fill"], order["target"])
 
 
 class ValidationTests(unittest.TestCase):

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+
+# Hourly experiments keep their source and top-level request files in Git.
+/1h/**
+!/1h/**/
+!/1h/**/*.py
+!/1h/request*.json
+!/1h/*/request.json
+/1h/**/data/
+/1h/**/cases/
+/1h/**/symbols/
+/1h/**/sources/
+/1h/**/results*/

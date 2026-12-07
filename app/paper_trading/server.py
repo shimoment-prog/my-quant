@@ -129,7 +129,7 @@ def handler_for(manager, port):
                             headers={"Content-Disposition": 'attachment; filename="trades-%s.csv"' % parts[2]})
                 files = {"/": ROOT / "frontend/index.html", "/assets/app.js": ROOT / "frontend/app.js",
                          "/assets/styles.css": ROOT / "frontend/styles.css",
-                         "/vendor/lightweight-charts.js": REPOSITORY / "strategy/ema_ma_rsi_key_candle/chart_assets/lightweight-charts-4.2.3.js"}
+                         "/vendor/lightweight-charts.js": REPOSITORY / "vendor/lightweight-charts/lightweight-charts-4.2.3.js"}
                 if path in files and files[path].is_file():
                     mime = "text/html; charset=utf-8" if path == "/" else "text/css; charset=utf-8" if path.endswith("css") else "text/javascript; charset=utf-8"
                     return self._send(files[path].read_bytes(), mime=mime)
@@ -145,6 +145,8 @@ def handler_for(manager, port):
                 if len(parts) == 4 and parts[:2] == ["api", "tasks"]:
                     if parts[3] == "action":
                         return self._send(manager.action(parts[2], body.get("action")))
+                    if parts[3] == "rename":
+                        return self._send(manager.rename(parts[2], body.get("name")))
                     if parts[3] == "copy":
                         return self._send(manager.copy_task(parts[2], body), 201)
                 if len(parts) == 3 and parts[:2] == ["api", "strategies"]:

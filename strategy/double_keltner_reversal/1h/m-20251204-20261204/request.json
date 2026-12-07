@@ -1,0 +1,52 @@
+{
+  "strategy_name": "双肯特纳通道逆势交易策略",
+  "strategy_version": "1.0.0",
+  "symbol": "MUSDT",
+  "market": "Binance USD-M perpetual",
+  "interval": "1h",
+  "timezone": "Asia/Shanghai",
+  "start": "2025-12-04T00:00:00+00:00",
+  "end": "2026-12-04T00:00:00+00:00",
+  "warmup_start": "2025-11-03T00:00:00+00:00",
+  "warmup_bars": 744,
+  "account": {
+    "initial_capital": 10000,
+    "fixed_margin": 400,
+    "leverage": 10,
+    "fee_percent": 0.05,
+    "slippage_ticks": 0
+  },
+  "filters": {
+    "tick_size": 0.0001,
+    "qty_step": 1.0,
+    "min_qty": 1.0,
+    "min_notional": 5.0,
+    "max_qty": 200000.0
+  },
+  "parameters": {
+    "ema_length": 50,
+    "atr_length": 50,
+    "inner_multiplier": 2.75,
+    "outer_multiplier": 3.75,
+    "reward_risk": 1
+  },
+  "intrabar": "stop-first",
+  "execution": {
+    "channel": "中轨为收盘价EMA50，上下轨为中轨加减对应倍数的Wilder ATR50。橙色三轨，蓝色仅上下轨。",
+    "long_signal": "空仓时收盘严格低于蓝色下轨触发。此后首根收涨且收盘严格高于当根橙色下轨的K线为多单关键K。",
+    "short_signal": "空仓时收盘严格高于蓝色上轨触发。此后首根收跌且收盘严格低于当根橙色上轨的K线为空单关键K。",
+    "waiting": "从触发后的下一根K开始找关键K。再次越过同侧蓝轨保留第一次触发。越过反向蓝轨优先改为等待反向关键K。等待不限时。",
+    "entry": "以关键K收盘价模拟入场。只检查后续K线触及止损或止盈。",
+    "stop_target": "取第一次蓝轨触发K至关键K的最低价作为多单止损，最高价作为空单止损，两端都含在内。以收盘进场价至止损的价格距离为1R，止盈按未扣费用的1:1设置。",
+    "exit": "若下一根或之后的K线开盘越过止损，按该开盘价退出。跳空越过止盈按目标价成交。若开盘在保护价之间且该K同时触及两侧，优先止损。",
+    "one_position": true,
+    "entry_on_exit_bar": false,
+    "reinvestment": false,
+    "end_position": "结束时刻排他。期末仓位以最后完整K线的收盘价估值。",
+    "funding_in_main_result": false,
+    "liquidation_included": false
+  },
+  "user_sizing_interpretation": "本金10000 USDT，每笔固定保证金400 USDT，10倍杠杆，目标名义金额4000 USDT，数量向下取整。",
+  "filters_snapshot": "data/market-filters.json",
+  "quantity_unit": "M"
+}

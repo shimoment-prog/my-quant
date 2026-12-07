@@ -12,7 +12,7 @@ import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from app.paper_trading.backend.service import Manager, MANUAL_TEMPLATE, DEFAULT_ACCOUNT
+from app.paper_trading.backend.service import Manager, MANUAL_TEMPLATE, DEFAULT_ACCOUNT, KELTNER_STRATEGY
 from app.paper_trading.backend.storage import Store
 from app.paper_trading.backend.market import MarketDataError
 from app.paper_trading.server import handler_for
@@ -97,6 +97,21 @@ class ServiceTests(unittest.TestCase):
         return self.manager.create({"name": "隔离实验", "symbol": "ETHUSDT", "interval": "1m",
             "strategy": self.strategy, "account": {**DEFAULT_ACCOUNT, "initial_capital": capital,
                 "order_amount": amount, "leverage": 2}, "start": start})["id"]
+
+    def test_keltner_tasks_require_hourly_interval_except_legacy_drafts(self):
+        body = {"name": "肯特纳逆势", "symbol": "ETHUSDT", "interval": "15m",
+                "strategy": KELTNER_STRATEGY, "account": DEFAULT_ACCOUNT}
+        with self.assertRaisesRegex(ValueError, "周期须为 1h"):
+            self.manager.create(body)
+        hourly = self.manager.create({**body, "interval": "1h"})
+        with self.assertRaisesRegex(ValueError, "周期须为 1h"):
+            self.manager.update(hourly["id"], body)
+        with patch.dict(KELTNER_STRATEGY, {"default_interval": "15m"}):
+            legacy = self.manager.create(body)
+        renamed = self.manager.update(legacy["id"], {**body, "name": "旧草稿"})
+        self.assertEqual(renamed["task"]["interval"], "15m")
+        self.assertEqual(renamed["task"]["name"], "旧草稿")
+        self.assertEqual(self.manager.update(legacy["id"], {**body, "interval": "1h"})["task"]["interval"], "1h")
 
     def ready(self, identifier):
         deadline = time.monotonic() + 2
@@ -599,7 +614,8 @@ class ServiceTests(unittest.TestCase):
         original_clock = self.client.server_time
         self.client.server_time = lambda: (_ for _ in ()).throw(MarketDataError("temporary startup reset"))
         retries = []
-        with patch.object(Manager, "_schedule_start_retry", side_effect=lambda rt, restoring: retries.append(rt.task["id"])):
+        with patch.object(Manager, "_schedule_start_retry",
+                          side_effect=lambda rt, restoring, lifecycle: retries.append(rt.task["id"])):
             other = Manager(self.store, self.client, Feed, online=True, event_workers=False)
             try:
                 deadline = time.monotonic() + 2
@@ -625,6 +641,107 @@ class ServiceTests(unittest.TestCase):
         self.manager.action(b, "stop")
         self.assertTrue(Feed.created[0].stopped)
         self.assertEqual(self.manager.detail(a)["task"]["status"], "stopped")
+
+    def test_force_stop_freezes_checkpoint_and_restarts_while_stale_history_is_blocked(self):
+        identifier = self.create()
+        self.open_position(identifier)
+        rt = self.manager._get(identifier)
+        checkpoint = rt.engine.snapshot()
+        cursor = rt.task["replay_cursor_ms"]
+        self.client.clock = 201 * STEP + 3
+        self.client.quotes.append(trade_quote(90, 201 * STEP + 2, 2))
+        entered, release = threading.Event(), threading.Event()
+        original = self.client.iter_agg_trades
+
+        def blocked(*args, **kwargs):
+            if threading.current_thread() is stale:
+                entered.set()
+                release.wait(3)
+                raise RuntimeError("old network completion")
+            yield from original(*args, **kwargs)
+
+        self.client.iter_agg_trades = blocked
+        old_lifecycle = rt.lifecycle
+        stale = threading.Thread(target=self.manager._deliver_feed_event,
+                                 args=(rt, "connection", {"status": "connected"}, old_lifecycle))
+        stale.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.manager.action(identifier, "close")
+            frozen = self.manager.action(identifier, "force_stop")["task"]
+            self.assertEqual(frozen["status"], "stopped")
+            self.assertEqual(frozen["stop_mode"], "force")
+            self.assertEqual(frozen["stop_checkpoint_ms"], cursor)
+            self.assertEqual(frozen["stopped_at_ms"], self.client.clock)
+            self.assertTrue(frozen["can_restart"])
+            self.assertEqual(frozen["replay_controls"], [])
+            saved_task, saved_engine = self.store.load_tasks()[0]
+            self.assertEqual(saved_task["status"], "stopped")
+            self.assertEqual(saved_engine, checkpoint)
+            self.assertEqual(rt.engine.snapshot(), checkpoint)
+            self.assertEqual(self.manager.feeds, {})
+            self.assertIsNotNone(self.manager.detail(identifier)["position"])
+
+            result = self.manager.action(identifier, "restart")
+            self.assertEqual(result["id"], identifier)
+            self.ready(identifier)
+            self.assertTrue(stale.is_alive())
+            detail = self.manager.detail(identifier)
+            self.assertFalse(detail["task"]["end_requested"])
+            self.assertFalse(detail["task"]["can_restart"])
+            self.assertEqual(detail["account"]["closed_count"], 1)
+            self.assertIsNone(detail["position"])
+            self.assertEqual(detail["trades"][-1]["exit_fill"], 90)
+            self.assertNotEqual(detail["trades"][-1]["exit_reason"], "manual_stop")
+        finally:
+            release.set()
+            stale.join(2)
+        self.assertFalse(stale.is_alive())
+        self.assertEqual(self.manager.detail(identifier)["task"]["status"], "running")
+        self.assertEqual(self.manager.detail(identifier)["account"]["closed_count"], 1)
+
+    def test_graceful_end_can_resume_existing_task_after_store_reload(self):
+        identifier = self.create()
+        self.ready(identifier)
+        original = self.manager._get(identifier).engine.snapshot()
+        stopped = self.manager.action(identifier, "stop")["task"]
+        self.assertEqual(stopped["stop_mode"], "manual")
+        self.assertEqual(stopped["stop_checkpoint_ms"], stopped["replay_cursor_ms"])
+        self.assertTrue(stopped["can_restart"])
+        self.manager.shutdown()
+        self.manager = Manager(self.store, self.client, Feed, online=False, event_workers=False)
+        self.assertTrue(self.manager.detail(identifier)["task"]["can_restart"])
+        self.assertEqual(self.manager._get(identifier).engine.snapshot(), original)
+        self.manager.action(identifier, "restart")
+        self.ready(identifier)
+        self.assertFalse(self.manager.detail(identifier)["task"]["end_requested"])
+
+    def test_force_stop_before_bootstrap_can_restart_without_a_checkpoint(self):
+        identifier = self.create(start=False)
+        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+        original = self.client.server_time
+
+        def blocked():
+            if not entered.is_set():
+                entered.set()
+                release.wait(3)
+                finished.set()
+                raise RuntimeError("old startup request failed")
+            return original()
+
+        self.client.server_time = blocked
+        self.manager.action(identifier, "start")
+        try:
+            self.assertTrue(entered.wait(1))
+            stopped = self.manager.action(identifier, "force_stop")["task"]
+            self.assertTrue(stopped["can_restart"])
+            self.assertIsNone(stopped["stop_checkpoint_ms"])
+            self.manager.action(identifier, "restart")
+            self.ready(identifier)
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(1))
+        self.assertEqual(self.manager.detail(identifier)["task"]["status"], "running")
 
     def test_running_config_is_immutable(self):
         identifier = self.create(); self.ready(identifier)
@@ -792,6 +909,110 @@ class ServiceTests(unittest.TestCase):
         finally:
             httpd.shutdown(); httpd.server_close()
 
+    def test_http_rename_keeps_the_running_account_and_open_position(self):
+        identifier = self.create()
+        self.open_position(identifier)
+        rt = self.manager._get(identifier)
+        checkpoint = rt.engine.snapshot()
+        task_before = self.manager.detail(identifier)["task"]
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.manager, 0))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        endpoint = "http://127.0.0.1:%d/api/tasks/%s/rename" % (httpd.server_address[1], identifier)
+
+        def send(name):
+            request = urllib.request.Request(endpoint, data=json.dumps({"name": name}).encode(),
+                                             headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=2) as response:
+                return json.load(response)
+
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as invalid:
+                send("  ")
+            self.assertEqual(invalid.exception.code, 400)
+            self.assertEqual(self.manager.detail(identifier)["task"]["name"], task_before["name"])
+            task = send("  ETH · 运行中  ")["task"]
+            self.assertEqual(task["id"], identifier)
+            self.assertEqual(task["status"], "running")
+            self.assertEqual(task["name"], "ETH · 运行中")
+            self.assertEqual(task["config"], {**task_before["config"], "name": task["name"]})
+            self.assertEqual(rt.engine.snapshot(), checkpoint)
+            document, state = self.store.load_tasks()[0]
+            self.assertEqual(document["name"], task["name"])
+            self.assertEqual(state, checkpoint)
+            self.assertEqual(self.manager.list_tasks()[0]["name"], task["name"])
+            send(task["name"])
+            self.assertEqual(sum(log["type"] == "task_renamed" for log in self.store.logs(identifier)), 1)
+            self.quote(110, 201 * STEP + 2, 2)
+            detail = self.manager.detail(identifier)
+            self.assertEqual(detail["account"]["closed_count"], 1)
+            self.assertEqual(detail["task"]["name"], task["name"])
+            self.assertEqual(len(Feed.created), 1)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_rename_during_history_replay_survives_the_commit(self):
+        identifier = self.create()
+        self.open_position(identifier)
+        rt = self.manager._get(identifier)
+        self.client.quotes.append(trade_quote(110, 201 * STEP + 2, 2))
+        self.client.clock = 201 * STEP + 3
+        entered, release = threading.Event(), threading.Event()
+        original = self.client.iter_agg_trades
+
+        def blocked(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            yield from original(*args, **kwargs)
+
+        with patch.object(self.client, "iter_agg_trades", side_effect=blocked):
+            worker = threading.Thread(target=self.manager._reconcile, args=(rt,))
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                with patch.object(self.store, "save", side_effect=sqlite3.OperationalError("test")):
+                    with self.assertRaises(sqlite3.OperationalError):
+                        self.manager.rename(identifier, "保存失败")
+                self.assertEqual(rt.task["name"], "隔离实验")
+                self.manager.rename(identifier, "补算中改名")
+            finally:
+                release.set()
+                worker.join(2)
+        self.assertFalse(worker.is_alive())
+        detail = self.manager.detail(identifier)
+        self.assertEqual(detail["account"]["closed_count"], 1)
+        self.assertEqual(detail["task"]["name"], "补算中改名")
+        self.assertEqual(rt.engine.config["name"], "补算中改名")
+        self.assertEqual(self.store.load_tasks()[0][0]["name"], "补算中改名")
+
+    def test_http_force_stop_and_restart_keep_same_task(self):
+        identifier = self.create()
+        self.ready(identifier)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.manager, 0))
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        endpoint = "http://127.0.0.1:%d/api/tasks/%s" % (httpd.server_address[1], identifier)
+
+        def send(action):
+            request = urllib.request.Request(endpoint + "/action",
+                data=json.dumps({"action": action}).encode(),
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(request, timeout=2) as response:
+                return json.load(response)
+
+        try:
+            stopped = send("force_stop")
+            self.assertEqual(stopped["id"], identifier)
+            self.assertEqual(stopped["task"]["status"], "stopped")
+            self.assertEqual(stopped["task"]["stop_mode"], "force")
+            self.assertTrue(stopped["task"]["can_restart"])
+            self.assertEqual(send("restart")["id"], identifier)
+            self.ready(identifier)
+            with urllib.request.urlopen(endpoint, timeout=2) as response:
+                self.assertEqual(json.load(response)["task"]["status"], "running")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_final_candle_worker_finishing_after_delete_does_not_restore_task(self):
         identifier = self.create(); self.open_position(identifier)
         entered, release = threading.Event(), threading.Event()
@@ -820,7 +1041,8 @@ class ServiceTests(unittest.TestCase):
         try:
             payload = json.load(urllib.request.urlopen(url + "/api/bootstrap"))
             self.assertEqual(payload["tasks"], [])
-            self.assertEqual(len(payload["strategies"]), 3)
+            self.assertIn(self.strategy["id"], {item["id"] for item in payload["strategies"]})
+            self.assertIn(MANUAL_TEMPLATE["id"], {item["id"] for item in payload["strategies"]})
             request = urllib.request.Request(url + "/api/tasks", data=b'{}', headers={"Content-Type": "application/json", "Origin": "https://example.com"})
             with self.assertRaises(urllib.error.HTTPError) as cm:
                 urllib.request.urlopen(request)

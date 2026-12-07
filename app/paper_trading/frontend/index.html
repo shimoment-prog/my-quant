@@ -26,6 +26,17 @@
     </div>
     <footer class="app-footer"><span>公开行情 · 独立模拟资金 · 北京时间 UTC+8</span><span>图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供</span></footer>
   </div>
+  <dialog id="rename-task-dialog" class="rename-task-dialog" aria-labelledby="rename-task-heading">
+    <form id="rename-task-form">
+      <h2 id="rename-task-heading">修改任务名称</h2>
+      <label class="field gap-small"><span>任务名称</span><input id="rename-task-name" required autofocus></label>
+      <p id="rename-task-error" class="form-error" role="alert" hidden></p>
+      <div class="actions gap">
+        <button id="rename-task-cancel" class="button" type="button">取消</button>
+        <button id="rename-task-save" class="button button-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

@@ -7,7 +7,8 @@ import threading
 import time
 import uuid
 
-from .engine import CODE_STRATEGY_ID, INTERVAL_MS, PaperEngine, validate_config, validate_manual
+from .engine import (CODE_STRATEGY_ID, KELTNER_DEFAULTS, KELTNER_STRATEGY_ID,
+                     INTERVAL_MS, PaperEngine, validate_config, validate_manual, validate_task_name)
 from .market import BinancePublicClient, MarketFeed, MarketDataError
 from .replay import replay, apply_control
 
@@ -18,6 +19,12 @@ CODE_STRATEGY = {
     "version": "1.0.0", "params": {"prior_bars": 3, "exit_model": "rr15"},
     "description": "橙色EMA10、白色SMA10、RSI14；连续同向后交叉，从下一根起等待关键K。支持四种退出。",
 }
+KELTNER_STRATEGY = {
+    "id": KELTNER_STRATEGY_ID, "kind": "code", "name": "双肯特纳通道 + DMI 逆势",
+    "version": "1.0.0", "params": KELTNER_DEFAULTS, "default_interval": "1h",
+    "description": "收盘越过蓝轨后，等关键 K 收回橙轨并确认 DMI。可加 ADX 过滤，按区间极值止损，固定 1R 止盈。",
+}
+CODE_STRATEGIES = {item["id"]: item for item in (CODE_STRATEGY, KELTNER_STRATEGY)}
 MANUAL_TEMPLATE = {
     "id": "builtin_ema_sma_rsi", "kind": "manual", "name": "双均线与RSI（简单模板）", "version": "1",
     "description": "同根已收盘K的均线交叉与RSI过滤；可复制修改，不等同于同向关键K代码策略。",
@@ -53,6 +60,7 @@ class Runtime:
         self.lock = threading.RLock()
         self.replay_lock = threading.Lock()
         self.replay_generation = 0
+        self.lifecycle = 0
         self.feed_queue = deque()
         self.feed_condition = threading.Condition()
         self.feed_worker_started = False
@@ -134,7 +142,7 @@ class Manager:
             self.market = {**self.market, "status": "error", "error": str(exc)}
 
     def strategies(self):
-        return copy.deepcopy([CODE_STRATEGY, MANUAL_TEMPLATE] + self.store.strategies())
+        return copy.deepcopy([*CODE_STRATEGIES.values(), MANUAL_TEMPLATE, *self.store.strategies()])
 
     def save_strategy(self, body, identifier=None):
         if not isinstance(body, dict):
@@ -155,22 +163,29 @@ class Manager:
         if not isinstance(supplied, dict):
             raise ValueError("请选择策略")
         identifier = supplied.get("id")
-        if identifier == CODE_STRATEGY_ID:
-            if str(supplied.get("version", "1.0.0")) != "1.0.0":
+        if identifier in CODE_STRATEGIES:
+            strategy = CODE_STRATEGIES[identifier]
+            if str(supplied.get("version", strategy["version"])) != strategy["version"]:
                 raise ValueError("代码策略版本不存在")
-            return {**copy.deepcopy(CODE_STRATEGY), "params": supplied.get("params", CODE_STRATEGY["params"])}
+            return {**copy.deepcopy(strategy), "params": supplied.get("params", strategy["params"])}
         if identifier == MANUAL_TEMPLATE["id"]:
             return copy.deepcopy(MANUAL_TEMPLATE)
         item = self.store.strategy(identifier, supplied.get("version"))
         return copy.deepcopy(item)
 
-    def _config(self, body, identifier):
+    def _config(self, body, identifier, previous_config=None):
         if not isinstance(body, dict):
             raise ValueError("任务设置必须为对象")
         config = {key: copy.deepcopy(body.get(key)) for key in ("name", "symbol", "interval")}
         config.update(id=identifier, strategy=self._strategy_snapshot(body.get("strategy")),
                       account=body.get("account", DEFAULT_ACCOUNT))
-        return validate_config(config)
+        config = validate_config(config)
+        if config["strategy"]["id"] == KELTNER_STRATEGY_ID and config["interval"] != KELTNER_STRATEGY["default_interval"]:
+            previous_config = previous_config or {}
+            if (previous_config.get("strategy", {}).get("id") != KELTNER_STRATEGY_ID or
+                    previous_config.get("interval") != config["interval"]):
+                raise ValueError("双肯特纳通道 + DMI 逆势任务的周期须为 1h")
+        return config
 
     def create(self, body):
         identifier = uuid.uuid4().hex
@@ -198,13 +213,27 @@ class Manager:
             self._ensure_present(rt)
             if rt.task["status"] != "draft":
                 raise ValueError("已运行的任务使用固定快照，请复制任务后调整")
-            config = self._config(body, identifier)
+            config = self._config(body, identifier, rt.task["config"])
             rt.task.update(config=config, name=config["name"], symbol=config["symbol"], interval=config["interval"])
             rt.engine = PaperEngine(config)
             self._save(rt, [self._event("task_updated", "草稿配置已更新")])
         if body.get("start") is True:
             self.action(identifier, "start")
         return {"id": identifier, "task": self.summary(rt)}
+
+    def rename(self, identifier, name):
+        rt = self._get(identifier)
+        with rt.lock:
+            self._ensure_present(rt)
+            name = validate_task_name(name)
+            previous_name = rt.task["name"]
+            if name != previous_name:
+                task = {**rt.task, "name": name, "config": {**rt.task["config"], "name": name}}
+                self._save(rt, [self._event("task_renamed", "任务名称已更新",
+                                           {"previous_name": previous_name, "name": name})], task=task)
+                rt.task = task
+                rt.engine.config["name"] = name
+            return {"id": identifier, "task": self.summary(rt)}
 
     def copy_task(self, identifier, body):
         rt = self._get(identifier)
@@ -231,21 +260,43 @@ class Manager:
         if rt.deleted:
             raise KeyError("任务不存在")
 
-    def _save(self, rt, events=()):
+    def _save(self, rt, events=(), *, task=None):
         # Asynchronous final-candle work or a previously captured shutdown
         # reference must not recreate a task after its deletion committed.
         with rt.lock:
             if rt.deleted:
                 return
-            rt.task["display_partial"] = copy.deepcopy(rt.partial)
-            self.store.save(rt.task, rt.engine.snapshot(), events, rt.chart_dirty)
+            task = rt.task if task is None else task
+            task["display_partial"] = copy.deepcopy(rt.partial)
+            self.store.save(task, rt.engine.snapshot(), events, rt.chart_dirty)
             rt.chart_dirty = []
             rt.last_save = time.monotonic()
 
     def summary(self, rt):
         with rt.lock:
             self._ensure_present(rt)
-            return {**copy.deepcopy(rt.task), "account": rt.engine.account_view()}
+            return {**self._task_view(rt), "account": rt.engine.account_view()}
+
+    @staticmethod
+    def _can_restart(rt):
+        if rt.task["status"] != "stopped":
+            return False
+        if rt.engine.state["initialized"]:
+            return rt.task.get("replay_cursor_ms") is not None
+        return rt.task.get("stop_mode") in {"manual", "force"}
+
+    def _task_view(self, rt):
+        return {**copy.deepcopy(rt.task), "can_restart": self._can_restart(rt)}
+
+    def _is_current(self, rt, lifecycle):
+        return not self.closed.is_set() and not rt.deleted and rt.lifecycle == lifecycle
+
+    @staticmethod
+    def _mark_stopped(task, mode="manual"):
+        task.update(status="stopped", pause_reason=None, recovery_in_progress=False,
+                    replay_progress=None, stopped_at_ms=now_ms(),
+                    stop_checkpoint_ms=task.get("replay_cursor_ms"), stop_mode=mode)
+        task["connection"] = {**task["connection"], "status": "disconnected", "message": "任务已结束"}
 
     def list_tasks(self):
         with self.lock:
@@ -263,7 +314,7 @@ class Manager:
         with rt.lock:
             self._ensure_present(rt)
             result = rt.engine.view()
-            result["task"] = copy.deepcopy(rt.task)
+            result["task"] = self._task_view(rt)
             if result.get("position"):
                 result["trades"] = result["trades"] + [copy.deepcopy(result["position"])]
             preview_metadata = None
@@ -301,8 +352,9 @@ class Manager:
         creates orders, and incomplete OHLC is explicitly marked incomplete.
         """
         with rt.lock:
-            if rt.deleted:
+            if rt.deleted or rt.task.get("stop_mode") == "force":
                 return
+            lifecycle = rt.lifecycle
             stamp = rt.engine.state["last_quote_timestamp_ms"]
             last_close = rt.engine.state["last_bar_close_ms"]
             if stamp is None or last_close is None:
@@ -322,7 +374,7 @@ class Manager:
                 candle = dict(numeric_candle(rows[0]), context_only=True,
                               closed=rows[0]["close_time_ms"] + 1 <= current)
                 with rt.lock:
-                    if self.closed.is_set() or rt.deleted or rt.task["status"] != "stopped":
+                    if not self._is_current(rt, lifecycle) or rt.task["status"] != "stopped":
                         return
                     rt.partial = candle
                     if candle["closed"]:
@@ -339,15 +391,9 @@ class Manager:
         with rt.lock:
             self._ensure_present(rt)
             bars, more = self.store.candles(identifier, before, around, limit)
-            specs = rt.engine.indicators
-        colors = ["#ff9f43", "#d8e2f0", "#a78bfa", "#2dd4bf", "#60a5fa"]
+            indicators = rt.engine.chart_indicators(bars)
         candles = [{"time": b["open_time_ms"] // 1000, "closed": True,
                     **{key: b[key] for key in ("open", "high", "low", "close", "volume")}} for b in bars]
-        indicators = [{"id": spec["id"], "name": spec["type"] + str(spec["length"]), "type": spec["type"],
-            "pane": "rsi" if spec["type"] == "RSI" else "main", "color": colors[i % len(colors)],
-            "data": [{"time": b["open_time_ms"] // 1000, "value": b["indicators"][spec["id"]]}
-                     for b in bars if b["indicators"].get(spec["id"]) is not None]}
-            for i, spec in enumerate(specs)]
         return {"candles": candles, "indicators": indicators, "has_more": more}
 
     def action(self, identifier, action):
@@ -356,9 +402,53 @@ class Manager:
         with rt.lock:
             self._ensure_present(rt)
             status = rt.task["status"]
-            if action == "start":
+            if action == "restart" or (action == "start" and status == "stopped"):
+                if not self._can_restart(rt):
+                    raise ValueError("该任务没有可恢复的检查点")
+                task = copy.deepcopy(rt.task)
+                engine = PaperEngine(rt.task["config"], rt.engine.snapshot())
+                restoring = engine.state["initialized"]
+                pending_exit = engine.state["pending_exit"]
+                if pending_exit and pending_exit["reason"] == "manual_stop":
+                    engine.state["pending_exit"] = None
+                task.update(status="starting", manual_paused=False, end_requested=False, end_action=None,
+                            pause_reason="connection", recovery_in_progress=True, replay_progress=None,
+                            replay_controls=[], execution_policy={"manual_paused": False, "end_requested": False,
+                                                                   "end_action": None},
+                            connection={"status": "connecting", "message": "正在从任务结束检查点恢复" if restoring else "正在初始化行情",
+                                        "last_event_ms": None})
+                self.store.save(task, engine.snapshot(), [self._event(
+                    "restarted", "正在从结束检查点补算历史成交、K线与账户" if restoring else "正在按原任务配置初始化行情",
+                    {"checkpoint_ms": task.get("replay_cursor_ms")})], rt.chart_dirty)
+                rt.task, rt.engine = task, engine
+                rt.chart_dirty = []
+                rt.last_save = time.monotonic()
+                self._invalidate_lifecycle(rt)
+                should_start = True
+                events = None
+            elif action == "force_stop":
+                if status == "stopped":
+                    return {"id": identifier, "task": self.summary(rt)}
+                if status not in {"starting", "running", "paused", "error"}:
+                    raise ValueError("该任务当前不能强制结束")
+                task = copy.deepcopy(rt.task)
+                task.update(manual_paused=False, end_requested=True, end_action=None,
+                            replay_controls=[], display_partial=copy.deepcopy(rt.partial))
+                self._mark_stopped(task, "force")
+                task["connection"]["message"] = "已强制结束，保留账户检查点与持仓"
+                self.store.save(task, rt.engine.snapshot(), [self._event(
+                    "force_stopped", "已强制结束，保留最后确认的账户、策略状态和持仓",
+                    {"checkpoint_ms": task["stop_checkpoint_ms"], "stopped_at_ms": task["stopped_at_ms"]})],
+                    rt.chart_dirty)
+                rt.task = task
+                rt.chart_dirty = []
+                rt.last_save = time.monotonic()
+                self._invalidate_lifecycle(rt)
+                should_detach = True
+                events = None
+            elif action == "start":
                 if status not in {"draft", "error"}:
-                    raise ValueError("请对草稿启动；已结束任务请复制创建新任务")
+                    raise ValueError("只有草稿、异常任务或有检查点的已结束任务可启动")
                 rt.task["status"] = "starting"
                 rt.task["pause_reason"] = "connection"
                 rt.task["recovery_in_progress"] = True
@@ -404,18 +494,34 @@ class Manager:
                 else:
                     events += apply_control(rt.engine, rt.task["execution_policy"], control)
                     if rt.task["execution_policy"].get("end_requested") and not rt.engine.state["position"]:
-                        rt.task.update(status="stopped", pause_reason=None, recovery_in_progress=False)
+                        self._mark_stopped(rt.task)
                         should_detach = True
                         events.append(self._event("stopped", "任务已结束，保留完整账户与交易记录"))
                 self._sync_status(rt)
             else:
                 raise ValueError("不支持的任务操作")
-            self._save(rt, events)
+            if events is not None:
+                self._save(rt, events)
+            lifecycle = rt.lifecycle
         if should_start:
-            self._spawn_start(rt)
+            self._spawn_start(rt, lifecycle=lifecycle)
         if should_detach:
-            self._detach(rt)
+            self._detach(rt, lifecycle, background=action == "force_stop")
         return {"id": identifier, "task": self.summary(rt)}
+
+    @staticmethod
+    def _invalidate_lifecycle(rt):
+        rt.lifecycle += 1
+        rt.replay_generation += 1
+        # A network request may outlive its replay cancellation. A new run owns
+        # an independent lock and feed worker while the stale request unwinds.
+        rt.replay_lock = threading.Lock()
+        rt.start_retry_scheduled = False
+        rt.recovery_retry_at = 0.0
+        with rt.feed_condition:
+            rt.feed_queue.clear()
+            rt.feed_worker_started = False
+            rt.feed_condition.notify_all()
 
     def _consume_controls(self, rt, through_ms):
         events = []
@@ -428,25 +534,29 @@ class Manager:
         rt.task["replay_controls"] = remaining
         policy = rt.task["execution_policy"]
         if policy.get("end_requested") and not rt.engine.state["position"]:
-            rt.task.update(status="stopped", pause_reason=None, recovery_in_progress=False)
+            self._mark_stopped(rt.task)
         return events
 
-    def _spawn_start(self, rt, restoring=False):
-        threading.Thread(target=self._start, args=(rt, restoring), name="start-" + rt.task["id"][:8], daemon=True).start()
+    def _spawn_start(self, rt, restoring=False, lifecycle=None):
+        lifecycle = rt.lifecycle if lifecycle is None else lifecycle
+        threading.Thread(target=self._start, args=(rt, restoring, lifecycle),
+                         name="start-" + rt.task["id"][:8], daemon=True).start()
 
-    def _schedule_start_retry(self, rt, restoring):
+    def _schedule_start_retry(self, rt, restoring, lifecycle):
         with rt.lock:
-            if rt.start_retry_scheduled or self.closed.is_set() or rt.deleted or rt.task["status"] in {"draft", "stopped"}:
+            if not self._is_current(rt, lifecycle) or rt.start_retry_scheduled or rt.task["status"] in {"draft", "stopped"}:
                 return
             rt.start_retry_scheduled = True
         def retry():
             if self.closed.wait(5):
                 return
             with rt.lock:
-                rt.start_retry_scheduled = False
-                if self.closed.is_set() or rt.deleted or rt.task["status"] in {"draft", "stopped"}:
+                if not self._is_current(rt, lifecycle):
                     return
-            self._start(rt, restoring)
+                rt.start_retry_scheduled = False
+                if rt.task["status"] in {"draft", "stopped"}:
+                    return
+            self._start(rt, restoring, lifecycle)
         threading.Thread(target=retry, name="retry-start-" + rt.task["id"][:8], daemon=True).start()
 
     def _sync_status(self, rt):
@@ -467,23 +577,25 @@ class Manager:
         else:
             task.update(status="running", pause_reason=None)
 
-    def _start(self, rt, restoring=False):
+    def _start(self, rt, restoring=False, lifecycle=None):
+        lifecycle = rt.lifecycle if lifecycle is None else lifecycle
         try:
-            if self.closed.is_set() or rt.deleted:
-                return
-            config = rt.task["config"]
+            with rt.lock:
+                if not self._is_current(rt, lifecycle) or rt.task["status"] == "stopped":
+                    return
+                config = rt.task["config"]
             server_now = self.client.server_time()
             filters = {k: float(v) for k, v in self.client.filters(config["symbol"]).items()
                        if k in {"tick_size", "qty_step", "min_qty", "min_notional", "max_qty"} and v is not None}
             with rt.lock:
-                if rt.deleted:
+                if not self._is_current(rt, lifecycle):
                     return
                 initialized = rt.engine.state["initialized"]
             if not initialized:
                 bars = [numeric_candle(bar) for bar in self.client.klines(config["symbol"], config["interval"], limit=601)]
                 completed = [bar for bar in bars if bar["close_time_ms"] + 1 <= server_now]
                 with rt.lock:
-                    if self.closed.is_set() or rt.deleted or rt.task["status"] == "stopped":
+                    if not self._is_current(rt, lifecycle) or rt.task["status"] == "stopped":
                         return
                     events = rt.engine.bootstrap(completed, filters, server_now)
                     rt.chart_dirty += copy.deepcopy(rt.engine.state["bars"])
@@ -494,22 +606,24 @@ class Manager:
                     rt.task["replay_baseline_ms"] = server_now
                     self._save(rt, events)
             else:
-                self._reconcile(rt, server_now, "后台重启或任务恢复")
+                self._reconcile(rt, server_now, "后台重启或任务恢复", lifecycle=lifecycle)
                 with rt.lock:
+                    if not self._is_current(rt, lifecycle) or rt.task["status"] == "stopped":
+                        return
                     rt.engine.state["filters"] = filters
             with rt.lock:
-                if self.closed.is_set() or rt.deleted or rt.task["status"] == "stopped":
+                if not self._is_current(rt, lifecycle) or rt.task["status"] == "stopped":
                     return
                 rt.task["recovery_in_progress"] = True
                 rt.task["connection"] = {"status": "connecting", "message": "正在连接币安实时行情", "last_event_ms": None}
                 self._sync_status(rt)
                 self._save(rt, [self._event("restored" if restoring else "ready",
                     "运行状态已恢复；行情补齐后按手动暂停设置继续" if restoring else "预热完成，等待连接正常后的新信号")])
-            self._attach(rt)
+            self._attach(rt, lifecycle)
         except MarketDataError as exc:
             if not self.closed.is_set():
                 with rt.lock:
-                    if rt.deleted or rt.task["status"] in {"draft", "stopped"}:
+                    if not self._is_current(rt, lifecycle) or rt.task["status"] in {"draft", "stopped"}:
                         return
                     if rt.task["manual_paused"]:
                         rt.task["recovery_in_progress"] = False
@@ -522,19 +636,23 @@ class Manager:
                     self._sync_status(rt)
                     events = []  # Preserve the checkpoint and pending strategy state for retry.
                     self._save(rt, events + [self._event("start_retry", "行情请求暂时失败，5秒后自动重试", {"error": str(exc)})])
-                self._schedule_start_retry(rt, restoring)
+                self._schedule_start_retry(rt, restoring, lifecycle)
         except Exception as exc:
             if not self.closed.is_set():
-                self._fail(rt, str(exc))
+                self._fail(rt, str(exc), lifecycle)
 
-    def _reconcile(self, rt, server_now=None, reason="实时行情断线恢复"):
+    def _reconcile(self, rt, server_now=None, reason="实时行情断线恢复", lifecycle=None):
         # Only one replay can own an account. HTTP controls remain responsive
         # while public history is fetched; they are queued with effective times.
-        with rt.replay_lock:
-            if self.closed.is_set() or rt.deleted:
+        with rt.lock:
+            lifecycle = rt.lifecycle if lifecycle is None else lifecycle
+            if not self._is_current(rt, lifecycle):
                 return
+            replay_lock = rt.replay_lock
+        with replay_lock:
             with rt.lock:
-                if not rt.engine.state["initialized"] or rt.task["status"] in {"draft", "stopped"} or rt.task["manual_paused"]:
+                if (not self._is_current(rt, lifecycle) or not rt.engine.state["initialized"] or
+                        rt.task["status"] in {"draft", "stopped"} or rt.task["manual_paused"]):
                     return
                 rt.task["recovery_in_progress"] = True
                 self._sync_status(rt)
@@ -551,12 +669,14 @@ class Manager:
                 raise MarketDataError("交易所时间早于账户恢复游标，等待时钟恢复")
             def progress(stamp, count):
                 with rt.lock:
-                    if generation == rt.replay_generation and not rt.task["manual_paused"]:
+                    if self._is_current(rt, lifecycle) and generation == rt.replay_generation and not rt.task["manual_paused"]:
                         rt.task["replay_progress"] = {"from_ms": cursor, "through_ms": stamp,
                                                       "target_ms": horizon, "quotes": count}
             result = replay(engine, self.client, cursor, horizon, after_id, policy, controls,
                             ReplayCancellation(self.closed, rt, generation), now_ms(), progress)
             with rt.lock:
+                if not self._is_current(rt, lifecycle):
+                    return
                 if generation != rt.replay_generation:
                     raise MarketDataError("暂停或恢复操作已更新，本轮补算副本已丢弃")
                 if self.closed.is_set() or rt.deleted or rt.task["status"] in {"draft", "stopped"} or rt.task["manual_paused"]:
@@ -575,7 +695,7 @@ class Manager:
                 task["last_replay"] = {"from_ms": cursor, "through_ms": result["through_ms"],
                     "completed_at_ms": now_ms(), "quotes": result["quote_count"], "bars": len(result["candles"])}
                 if result["stopped"]:
-                    task.update(status="stopped", pause_reason=None)
+                    self._mark_stopped(task)
                     task["connection"]["message"] = "历史补算已完成，任务已结束"
                 events = result["events"] + [self._event("history_replayed", "历史成交与K线已补算，账户及交易记录已同步", task["last_replay"])]
                 if result["candles"]:
@@ -584,6 +704,7 @@ class Manager:
                     events.append(self._event("auto_resumed", "历史账户已补齐，继续实时模拟"))
                 # SQLite snapshot, candles and all trade logs commit atomically.
                 # A failed save leaves the in-memory checkpoint untouched.
+                engine.config["name"] = task["name"]
                 self.store.save(task, engine.snapshot(), events, rt.chart_dirty + result["candles"])
                 rt.task, rt.engine = task, engine
                 rt.chart_dirty = []
@@ -592,29 +713,35 @@ class Manager:
                     rt.partial = None
                 self._sync_status(rt)
             if rt.task["status"] == "stopped":
-                self._detach(rt)
+                self._detach(rt, lifecycle)
 
-    def _attach(self, rt):
+    def _attach(self, rt, lifecycle=None):
         key = (rt.task["symbol"], rt.task["interval"])
         with rt.lock:
-            if self.closed.is_set() or rt.deleted or rt.task["status"] in {"stopped", "draft"}:
+            lifecycle = rt.lifecycle if lifecycle is None else lifecycle
+            if not self._is_current(rt, lifecycle) or rt.task["status"] in {"stopped", "draft"}:
                 return
             with self.lock:
                 pair = self.feeds.get(key)
                 new = pair is None
                 if new:
-                    pair = {"tasks": set(), "connection": {"status": "connecting", "message": "正在连接公开行情", "last_event_ms": None},
-                            "feed": self.feed_factory(*key, on_event=lambda k, d: self._feed_event(key, k, d), client=self.client)}
+                    token = object()
+                    pair = {"tasks": {}, "token": token, "connection": {
+                        "status": "connecting", "message": "正在连接公开行情", "last_event_ms": None},
+                        "feed": self.feed_factory(*key, on_event=lambda k, d: self._feed_event(key, k, d, token),
+                                                  client=self.client)}
                     self.feeds[key] = pair
-                pair["tasks"].add(rt.task["id"])
+                pair["tasks"][rt.task["id"]] = lifecycle
             if not new:
                 rt.task["connection"] = copy.deepcopy(pair["connection"])
                 rt.task["recovery_in_progress"] = True
                 self._sync_status(rt)
                 self._save(rt)
         if not new and pair["connection"]["status"] == "connected":
-            if self._try_reconcile(rt, pair["connection"]):
+            if self._try_reconcile(rt, pair["connection"], lifecycle):
                 with rt.lock:
+                    if not self._is_current(rt, lifecycle) or rt.task["status"] == "stopped":
+                        return
                     self._sync_status(rt)
                     self._save(rt)
         if new:
@@ -624,23 +751,30 @@ class Manager:
             if orphan:
                 pair["feed"].stop()
 
-    def _detach(self, rt):
+    def _detach(self, rt, lifecycle=None, background=False):
         key = (rt.task["symbol"], rt.task["interval"])
         stop = None
-        with self.lock:
-            pair = self.feeds.get(key)
-            if pair:
-                pair["tasks"].discard(rt.task["id"])
-                if not pair["tasks"]:
-                    stop = self.feeds.pop(key)["feed"]
-        if stop:
-            stop.stop()
-        if rt.task["status"] == "stopped":
-            self._capture_final_bar(rt)
-
-    def _fail(self, rt, message):
         with rt.lock:
-            if rt.deleted:
+            if lifecycle is not None and (rt.lifecycle != lifecycle or rt.task["status"] != "stopped"):
+                return
+            with self.lock:
+                pair = self.feeds.get(key)
+                if pair:
+                    pair["tasks"].pop(rt.task["id"], None)
+                    if not pair["tasks"]:
+                        stop = self.feeds.pop(key)["feed"]
+            if rt.task["status"] == "stopped":
+                self._capture_final_bar(rt)
+        if stop:
+            if background:
+                threading.Thread(target=stop.stop, daemon=True).start()
+            else:
+                stop.stop()
+
+    def _fail(self, rt, message, lifecycle=None):
+        with rt.lock:
+            lifecycle = rt.lifecycle if lifecycle is None else lifecycle
+            if not self._is_current(rt, lifecycle) or rt.task["status"] == "stopped":
                 return
             rt.task["status"] = "error"
             rt.task["pause_reason"] = "error"
@@ -650,17 +784,19 @@ class Manager:
         # Existing positions still receive prices and protective exits even
         # when a candle/strategy operation failed. Start/retry can reconcile.
         if rt.engine.state["position"]:
-            self._attach(rt)
+            self._attach(rt, lifecycle)
 
-    def _try_reconcile(self, rt, connection=None):
+    def _try_reconcile(self, rt, connection=None, lifecycle=None):
+        lifecycle = rt.lifecycle if lifecycle is None else lifecycle
         try:
-            self._reconcile(rt)
-            return True
+            self._reconcile(rt, lifecycle=lifecycle)
+            with rt.lock:
+                return self._is_current(rt, lifecycle) and rt.task["status"] != "stopped"
         except MarketDataError as exc:
             # A working quote transport with a temporarily failing REST
             # backfill must keep retrying, rather than become a strategy error.
             with rt.lock:
-                if rt.deleted or rt.task["status"] in {"draft", "stopped"} or self.closed.is_set():
+                if not self._is_current(rt, lifecycle) or rt.task["status"] in {"draft", "stopped"}:
                     return False
                 if rt.task["manual_paused"]:
                     rt.task["recovery_in_progress"] = False
@@ -678,24 +814,26 @@ class Manager:
                 self._save(rt, events)
             return False
 
-    def _feed_event(self, key, kind, data):
+    def _feed_event(self, key, kind, data, token=None):
         if self.closed.is_set():
             return
         if kind in {"bar", "partial"}:
             data = numeric_candle(data)
         with self.lock:
             pair = self.feeds.get(key)
+            if not pair or (token is not None and pair["token"] is not token):
+                return
             if pair and kind == "connection":
                 pair["connection"] = {"status": data["status"], "message": data.get("message", ""),
                                       "last_event_ms": data.get("received_ms", now_ms()),
                                       "source": data.get("source", "binance_ws")}
-            targets = [self.tasks[i] for i in pair["tasks"] if i in self.tasks and not self.tasks[i].deleted] if pair else []
-        for rt in targets:
+            targets = [(self.tasks[i], lifecycle) for i, lifecycle in pair["tasks"].items() if i in self.tasks]
+        for rt, lifecycle in targets:
             if not self.event_workers:
-                self._deliver_feed_event(rt, kind, data)
+                self._deliver_feed_event(rt, kind, data, lifecycle)
                 continue
             with rt.feed_condition:
-                if rt.deleted or (rt.task["manual_paused"] and kind in {"quote", "bar"}):
+                if not self._is_current(rt, lifecycle) or (rt.task["manual_paused"] and kind in {"quote", "bar"}):
                     continue
                 if len(rt.feed_queue) >= 4000:
                     # A task falling behind replays the exchange history from
@@ -706,33 +844,37 @@ class Manager:
                 rt.feed_queue.append((kind, copy.deepcopy(data)))
                 if not rt.feed_worker_started:
                     rt.feed_worker_started = True
-                    threading.Thread(target=self._task_feed_worker, args=(rt,), name="account-" + rt.task["id"][:8], daemon=True).start()
+                    threading.Thread(target=self._task_feed_worker, args=(rt, lifecycle),
+                                     name="account-" + rt.task["id"][:8], daemon=True).start()
                 rt.feed_condition.notify()
 
-    def _task_feed_worker(self, rt):
-        while not self.closed.is_set() and not rt.deleted:
+    def _task_feed_worker(self, rt, lifecycle):
+        while True:
             with rt.feed_condition:
+                if not self._is_current(rt, lifecycle):
+                    return
                 if not rt.feed_queue:
                     rt.feed_condition.wait(.5)
                     continue
                 kind, data = rt.feed_queue.popleft()
-            self._deliver_feed_event(rt, kind, data)
+            self._deliver_feed_event(rt, kind, data, lifecycle)
 
-    def _deliver_feed_event(self, rt, kind, data):
+    def _deliver_feed_event(self, rt, kind, data, lifecycle=None):
         with rt.lock:
-            if rt.deleted or self.closed.is_set() or (rt.task["manual_paused"] and kind in {"quote", "bar"}):
+            lifecycle = rt.lifecycle if lifecycle is None else lifecycle
+            if not self._is_current(rt, lifecycle) or (rt.task["manual_paused"] and kind in {"quote", "bar"}):
                 return
         try:
             if kind == "connection" and data.get("status") == "connected":
-                if not self._try_reconcile(rt, data):
+                if not self._try_reconcile(rt, data, lifecycle):
                     return
             elif kind in {"quote", "partial", "bar"}:
                 with rt.lock:
                     retry = (rt.task.get("recovery_in_progress") and rt.task["connection"]["status"] == "recovering" and
                              rt.task["status"] in {"running", "paused"} and time.monotonic() >= rt.recovery_retry_at)
-                if retry and self._try_reconcile(rt):
+                if retry and self._try_reconcile(rt, lifecycle=lifecycle):
                     with rt.lock:
-                        if rt.task["status"] not in {"draft", "stopped", "error"}:
+                        if self._is_current(rt, lifecycle) and rt.task["status"] not in {"draft", "stopped", "error"}:
                             rt.task["connection"].update(status="connected", message="历史成交、K线与账户已补齐，继续接收实时数据")
                             self._sync_status(rt)
                             events = [self._event("recovery_complete", "历史成交、指标与账户补算完成")]
@@ -746,16 +888,16 @@ class Manager:
                     missing = (previous_id is not None and next_id is not None and
                                str(previous_id).isdigit() and str(next_id).isdigit() and
                                int(next_id) > int(previous_id) + 1)
-                if missing and not self._try_reconcile(rt):
+                if missing and not self._try_reconcile(rt, lifecycle=lifecycle):
                     return
             elif kind == "bar":
                 with rt.lock:
                     missing = data["open_time_ms"] > (rt.engine.state["last_bar_close_ms"] or 0)
-                if missing and not self._try_reconcile(rt):
+                if missing and not self._try_reconcile(rt, lifecycle=lifecycle):
                     return
             detach = False
             with rt.lock:
-                if self.closed.is_set() or rt.deleted:
+                if not self._is_current(rt, lifecycle):
                     return
                 if rt.task["manual_paused"] and kind in {"quote", "bar"}:
                     return
@@ -784,7 +926,7 @@ class Manager:
                     events += self._consume_controls(rt, data["timestamp_ms"])
                     if rt.task["status"] == "stopped":
                         self._save(rt, events)
-                        threading.Thread(target=self._detach, args=(rt,), daemon=True).start()
+                        threading.Thread(target=self._detach, args=(rt, lifecycle), daemon=True).start()
                         return
                     events += rt.engine.on_quote(float(data["price"]), data["timestamp_ms"], data.get("trade_id"),
                                                 max(data.get("received_ms", now_ms()), data["timestamp_ms"]))
@@ -792,10 +934,7 @@ class Manager:
                     rt.task["replay_cursor_ms"] = max(rt.task.get("replay_cursor_ms") or 0, data["timestamp_ms"])
                     rt.task["connection"]["last_event_ms"] = data.get("received_ms", now_ms())
                     if rt.task["execution_policy"].get("end_requested") and not rt.engine.state["position"]:
-                        rt.task["status"] = "stopped"
-                        rt.task["pause_reason"] = None
-                        rt.task["recovery_in_progress"] = False
-                        rt.task["connection"]["message"] = "任务已结束"
+                        self._mark_stopped(rt.task)
                         detach = True
                         events.append(self._event("stopped", "持仓已结束，任务完成"))
                 elif kind == "bar":
@@ -804,7 +943,7 @@ class Manager:
                     events += self._consume_controls(rt, data["close_time_ms"] + 1)
                     if rt.task["status"] == "stopped":
                         self._save(rt, events)
-                        threading.Thread(target=self._detach, args=(rt,), daemon=True).start()
+                        threading.Thread(target=self._detach, args=(rt, lifecycle), daemon=True).start()
                         return
                     policy = rt.task["execution_policy"]
                     events += rt.engine.on_bar(data, max(data.get("event_time_ms", now_ms()), data["close_time_ms"] + 1),
@@ -818,9 +957,9 @@ class Manager:
                 if events or kind in {"bar", "connection"} or time.monotonic() - rt.last_save > 5:
                     self._save(rt, events)
             if detach:
-                self._detach(rt)
+                self._detach(rt, lifecycle)
         except Exception as exc:
-            self._fail(rt, str(exc))
+            self._fail(rt, str(exc), lifecycle)
 
     def delete(self, identifier):
         rt = self._get(identifier)
@@ -842,7 +981,7 @@ class Manager:
                 self.tasks.pop(identifier, None)
                 pair = self.feeds.get((rt.task["symbol"], rt.task["interval"]))
                 if pair:
-                    pair["tasks"].discard(identifier)
+                    pair["tasks"].pop(identifier, None)
         self._detach(rt)
 
     def shutdown(self):

@@ -13,12 +13,21 @@ import math
 import re
 from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
 
+if __package__:
+    from . import keltner_dmi
+else:
+    import keltner_dmi
+
 
 INTERVAL_MS = {"1m": 60000, "3m": 180000, "5m": 300000,
                "15m": 900000, "30m": 1800000, "1h": 3600000,
                "2h": 7200000, "4h": 14400000, "6h": 21600000,
                "8h": 28800000, "12h": 43200000, "1d": 86400000}
 CODE_STRATEGY_ID = "ema_ma_rsi_key_candle_same_direction"
+KELTNER_STRATEGY_ID = "double_keltner_dmi_reversal"
+KELTNER_DEFAULTS = {"length": 80, "inner_multiplier": 2.5, "outer_multiplier": 3.5,
+                    "dmi_length": 14, "max_adverse_di_points": 15, "adx_enabled": False, "adx_max": 45}
+INDICATOR_COLORS = ["#ff9f43", "#d8e2f0", "#a78bfa", "#2dd4bf", "#60a5fa"]
 EXITS = {"rr15", "trail_ema", "ema_slow", "ema_turn"}
 FIELDS = {"open", "high", "low", "close", "volume"}
 OPS = {"gt", "gte", "lt", "lte", "cross_up", "cross_down", "between",
@@ -56,6 +65,10 @@ def _text(value, label, default=None):
     if not isinstance(value, str) or not value.strip() or len(value) > 200:
         raise ValueError(label + "必须是1至200个字符的文本")
     return value.strip()
+
+
+def validate_task_name(value):
+    return _text(value, "任务名称")
 
 
 def _boolean(value, label):
@@ -165,19 +178,34 @@ def validate_config(config):
                        "name": _text(strategy.get("name", identifier), "策略名称"),
                        "version": _text(strategy.get("version", "1.0.0"), "策略版本")}
     if kind == "code":
-        if identifier != CODE_STRATEGY_ID:
-            raise ValueError("未知代码策略，请先在后端注册适配器")
         params = _object(strategy.get("params", {}), "策略参数")
-        exit_model = _choice(params.get("exit_model", "rr15"), EXITS, "退出方式")
-        result_strategy["params"] = {"prior_bars": _number(params.get("prior_bars", 3), "交叉前同向根数", 3, 10, True),
-                                     "exit_model": exit_model}
+        if identifier == KELTNER_STRATEGY_ID:
+            params = {**KELTNER_DEFAULTS, **params}
+            inner = _number(params["inner_multiplier"], "橙轨倍数", .01, 25)
+            outer = _number(params["outer_multiplier"], "蓝轨倍数", .01, 25)
+            if outer <= inner:
+                raise ValueError("蓝轨倍数必须大于橙轨倍数")
+            result_strategy["params"] = {
+                "length": _number(params["length"], "通道周期", 2, 500, True),
+                "inner_multiplier": inner, "outer_multiplier": outer,
+                "dmi_length": _number(params["dmi_length"], "DMI 周期", 2, 100, True),
+                "max_adverse_di_points": _number(params["max_adverse_di_points"], "反向 DI 上限", 0, 100),
+                "adx_enabled": _boolean(params["adx_enabled"], "ADX 过滤"),
+                "adx_max": _number(params["adx_max"], "ADX 上限", .01, 100),
+            }
+        elif identifier == CODE_STRATEGY_ID:
+            exit_model = _choice(params.get("exit_model", "rr15"), EXITS, "退出方式")
+            result_strategy["params"] = {"prior_bars": _number(params.get("prior_bars", 3), "交叉前同向根数", 3, 10, True),
+                                         "exit_model": exit_model}
+        else:
+            raise ValueError("未知代码策略，请先在后端注册适配器")
     else:
         result_strategy["params"] = {}
         result_strategy["definition"] = validate_manual(strategy.get("definition"))
     account = _object(config.get("account", {}), "账户设置")
     sizing = _choice(account.get("sizing", "margin"), {"margin", "notional"}, "单笔金额口径")
     result = {"id": _text(config.get("id", "task"), "任务ID"),
-              "name": _text(config.get("name", symbol + " 模拟任务"), "任务名称"),
+              "name": validate_task_name(config.get("name", symbol + " 模拟任务")),
               "symbol": symbol, "interval": interval, "strategy": result_strategy,
               "account": {"initial_capital": _positive(account.get("initial_capital", 10000), "初始本金"),
                           "sizing": sizing,
@@ -255,7 +283,11 @@ class PaperEngine:
     def __init__(self, config, state=None):
         self.config = validate_config(config)
         self.step_ms = INTERVAL_MS[self.config["interval"]]
-        if self.config["strategy"]["kind"] == "code":
+        self.is_keltner = (self.config["strategy"]["kind"] == "code" and
+                           self.config["strategy"]["id"] == KELTNER_STRATEGY_ID)
+        if self.is_keltner:
+            self.indicators = keltner_dmi.chart_specs(self.config["strategy"]["params"])
+        elif self.config["strategy"]["kind"] == "code":
             self.indicators = [{"id": "ema", "type": "EMA", "length": 10, "source": "close"},
                                {"id": "sma", "type": "SMA", "length": 10, "source": "close"},
                                {"id": "rsi", "type": "RSI", "length": 14, "source": "close"}]
@@ -305,8 +337,13 @@ class PaperEngine:
             raise ValueError("K线高低开收价格关系错误")
         return result
 
+    def _indicators_for(self, candle):
+        if self.is_keltner:
+            return keltner_dmi.calculate(self.state["indicator_state"], candle, self.config["strategy"]["params"])
+        return _calculate_indicators(self.indicators, self.state["indicator_state"], candle)
+
     def _advance(self, candle):
-        values, recursion = _calculate_indicators(self.indicators, self.state["indicator_state"], candle)
+        values, recursion = self._indicators_for(candle)
         self.state["indicator_state"] = recursion
         stored = dict(candle, indicators=values)
         self.state["bars"].append(stored)
@@ -329,15 +366,17 @@ class PaperEngine:
         candle = self._candle(candle)
         if candle["open_time_ms"] != self.state["last_bar_close_ms"]:
             return {}
-        values, _ = _calculate_indicators(self.indicators, self.state["indicator_state"], candle)
+        values, _ = self._indicators_for(candle)
         return values
 
     def bootstrap(self, candles, filters, now_ms):
         if self.state["initialized"]:
             raise ValueError("已有状态不能重复初始化，请使用on_bar补齐")
         now_ms = self._stamp(now_ms, "当前时间")
-        if not isinstance(candles, list) or len(candles) < WARMUP_BARS:
-            raise ValueError("初始化至少需要200根完整K线")
+        params = self.config["strategy"]["params"]
+        minimum = max(WARMUP_BARS, params["length"]) if self.is_keltner else WARMUP_BARS
+        if not isinstance(candles, list) or len(candles) < minimum:
+            raise ValueError(f"初始化至少需要{minimum}根完整K线")
         filters = _object(filters, "合约限制")
         normalized_filters = {key: _positive(filters.get(key), "合约" + key) for key in ("tick_size", "qty_step", "min_qty", "min_notional")}
         if filters.get("max_qty") is not None:
@@ -455,10 +494,64 @@ class PaperEngine:
                             {"label": "交叉下一根起首根有效关键K", "pass": True}]}
         return side, audit, events
 
+    def _keltner_signal(self, bar, received_ms):
+        current = bar["indicators"]
+        params = self.config["strategy"]["params"]
+        if (any(current.get(key) is None for key in ("kc_outer_lower", "kc_outer_upper", "dmi_plus", "dmi_minus"))
+                or (params["adx_enabled"] and current.get("adx") is None)):
+            return 0, None, []
+        close = bar["close"]
+        lower, upper = current["kc_outer_lower"], current["kc_outer_upper"]
+        breach = 1 if close < lower else -1 if close > upper else 0
+        setup = self.state["setup"]
+        if breach and (setup is None or setup["side"] != breach):
+            extreme = bar["low"] if breach == 1 else bar["high"]
+            self.state["setup"] = {
+                "side": breach, "trigger_bar_open_ms": bar["open_time_ms"],
+                "trigger_close": close, "outer_boundary": lower if breach == 1 else upper,
+                "extreme": extreme, "extreme_bar_open_ms": bar["open_time_ms"],
+            }
+            return 0, None, [self._event("setup_armed", "收盘越过蓝轨，等待后续关键 K", received_ms,
+                                         self.state["setup"])]
+        if setup is None:
+            return 0, None, []
+        side = setup["side"]
+        extreme = bar["low"] if side == 1 else bar["high"]
+        if side * (extreme - setup["extreme"]) < 0:
+            setup.update(extreme=extreme, extreme_bar_open_ms=bar["open_time_ms"])
+        inner = current["kc_inner_lower" if side == 1 else "kc_inner_upper"]
+        if side * (close - bar["open"]) <= 0 or side * (close - inner) <= 0:
+            return 0, None, []
+
+        di_gap = side * (Decimal(str(current["dmi_plus"])) - Decimal(str(current["dmi_minus"])))
+        di_pass = di_gap >= -Decimal(str(params["max_adverse_di_points"]))
+        adx_pass = not params["adx_enabled"] or current["adx"] < params["adx_max"]
+        self.state["setup"] = None
+        checks = [
+            {"label": "收盘越过反转侧蓝轨", "pass": True},
+            {"label": "关键 K 方向一致并收回橙轨", "pass": True},
+            {"label": "DI 差达到入场门槛", "value": float(di_gap),
+             "minimum": -params["max_adverse_di_points"], "pass": di_pass},
+        ]
+        if params["adx_enabled"]:
+            checks.append({"label": "ADX 低于入场上限", "value": current["adx"],
+                           "exclusive_maximum": params["adx_max"], "pass": adx_pass})
+        audit = {"strategy_id": KELTNER_STRATEGY_ID, "trigger": copy.deepcopy(setup),
+                 "key": {key: bar[key] for key in ("open_time_ms", "close_time_ms", "open", "high", "low", "close")},
+                 "indicators": dict(current), "signal_time_ms": bar["close_time_ms"] + 1,
+                 "di_gap": float(di_gap), "adx": current["adx"], "checks": checks}
+        if not (di_pass and adx_pass):
+            return 0, None, [self._event("entry_filtered", "关键 K 未通过过滤，等待下一次破蓝轨",
+                                         received_ms, audit)]
+        return side, audit, []
+
     def _queue_entry(self, side, audit, bar, received_ms):
         filters = self.state["filters"]
         tick, reference = filters["tick_size"], bar["close"]
-        if self.config["strategy"]["kind"] == "code":
+        if self.is_keltner:
+            stop = _round_tick(audit["trigger"]["extreme"], tick)
+            rr, mode = 1, "fixed_1r"
+        elif self.config["strategy"]["kind"] == "code":
             stop = _round_tick(bar["indicators"]["ema"], tick)
             rr = 1.5
             mode = self.config["strategy"]["params"]["exit_model"]
@@ -472,13 +565,16 @@ class PaperEngine:
         target = _target(reference, stop, rr, tick)
         risk = side * (reference - stop)
         if stop <= 0 or risk + tick * 1e-9 < tick or target <= 0 or side * (target - reference) <= 0:
-            return [self._event("entry_rejected", "初始止损或目标无效，继续等待后续关键K", received_ms)]
+            message = ("初始止损或目标无效，等待下一次破蓝轨" if self.is_keltner
+                       else "初始止损或目标无效，继续等待后续关键K")
+            return [self._event("entry_rejected", message, received_ms)]
+        fixed_target = mode in {"fixed_1r", "rr15"}
         self.state["pending_order"] = {"side": side, "signal_time_ms": bar["close_time_ms"] + 1,
                                        "signal_received_ms": received_ms,
                                        "signal_bar_open_ms": bar["open_time_ms"],
                                        "entry_reference": reference, "initial_stop": stop,
-                                       "target": target if mode == "rr15" else None,
-                                       "activation_level": target if mode != "rr15" else None,
+                                       "target": target if fixed_target else None,
+                                       "activation_level": None if fixed_target else target,
                                        "exit_model": mode, "audit": audit}
         self.state["setup"] = None
         return [self._event("entry_signal", "收盘信号确认，等待之后实时价格模拟成交", received_ms, self.state["pending_order"])]
@@ -513,7 +609,8 @@ class PaperEngine:
             events.extend(self.cancel_setup("已暂停新开仓"))
         elif self.state["pending_order"] is None and self.state["last_exit_bar_open_ms"] != bar["open_time_ms"]:
             if self.config["strategy"]["kind"] == "code":
-                side, audit, signal_events = self._code_signal(bar, received_ms)
+                signal = self._keltner_signal if self.is_keltner else self._code_signal
+                side, audit, signal_events = signal(bar, received_ms)
                 events.extend(signal_events)
             else:
                 current, previous = self._flatten(bar), self._flatten(self.state["bars"][-2]) if len(self.state["bars"]) > 1 else None
@@ -532,7 +629,7 @@ class PaperEngine:
 
     def _close_management(self, bar, received_ms):
         p = self.state["position"]
-        if p is None or self.state["pending_exit"] is not None:
+        if self.is_keltner or p is None or self.state["pending_exit"] is not None:
             return []
         if bar["close_time_ms"] + 1 <= p["signal_time_ms"]:
             return []
@@ -757,21 +854,31 @@ class PaperEngine:
                 "return_percent": 100 * (equity / initial - 1),
                 "max_drawdown_percent": self.state["max_drawdown_percent"]}
 
+    def chart_indicators(self, bars):
+        chart_indicators = []
+        for index, spec in enumerate(self.indicators):
+            key = spec["id"]
+            series = {
+                "id": key, "type": spec["type"],
+                "name": spec.get("name", spec["type"] + str(spec["length"])),
+                "pane": spec.get("pane", "rsi" if spec["type"] == "RSI" else "main"),
+                "color": spec.get("color", INDICATOR_COLORS[index % len(INDICATOR_COLORS)]),
+                "data": [{"time": bar["open_time_ms"] // 1000, "value": bar["indicators"][key]}
+                         for bar in bars if bar["indicators"].get(key) is not None],
+            }
+            if "levels" in spec:
+                series["levels"] = spec["levels"]
+            chart_indicators.append(series)
+        return chart_indicators
+
     def view(self):
         p = self.state["position"]
         trades = self.state["trades"]
         account = self.account_view()
-        colors = ["#ff9f43", "#d8e2f0", "#a78bfa", "#2dd4bf", "#60a5fa"]
-        chart_indicators = []
-        for index, spec in enumerate(self.indicators):
-            chart_indicators.append({"id": spec["id"], "name": spec["type"] + str(spec["length"]),
-                                     "type": spec["type"], "pane": "rsi" if spec["type"] == "RSI" else "main",
-                                     "color": colors[index % len(colors)],
-                                     "data": [{"time": bar["open_time_ms"] // 1000, "value": bar["indicators"][spec["id"]]}
-                                              for bar in self.state["bars"] if bar["indicators"].get(spec["id"]) is not None]})
         chart = {"candles": [{"time": bar["open_time_ms"] // 1000,
                                **{key: bar[key] for key in ("open", "high", "low", "close", "volume")},
-                               "closed": True} for bar in self.state["bars"]], "indicators": chart_indicators}
+                               "closed": True} for bar in self.state["bars"]],
+                 "indicators": self.chart_indicators(self.state["bars"])}
         return copy.deepcopy({"account": account, "position": p, "pending_order": self.state["pending_order"],
                               "pending_exit": self.state["pending_exit"], "trades": trades,
                               "equity": self.state["equity"], "chart": chart,

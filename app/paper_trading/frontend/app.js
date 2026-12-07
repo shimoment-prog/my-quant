@@ -3,7 +3,21 @@
 
   const main = document.getElementById('main');
   const statusLabel = document.getElementById('server-state');
+  const renameDialog = document.getElementById('rename-task-dialog');
+  const renameInput = document.getElementById('rename-task-name');
+  const renameError = document.getElementById('rename-task-error');
+  const renameSave = document.getElementById('rename-task-save');
+  const renameCancel = document.getElementById('rename-task-cancel');
   const STORAGE_KEY = 'paper-trading.selected-task';
+  const KELTNER_DMI_STRATEGY = 'double_keltner_dmi_reversal';
+  const emaStrategyDefaults = {prior_bars: 3, exit_model: 'rr15'};
+  const dmiFields = [
+    ['length', '肯特纳周期 · 根', 'min="2" max="500" step="1"'],
+    ['inner_multiplier', '橙轨倍数', 'min="0.01" max="25" step="any"'],
+    ['outer_multiplier', '蓝轨倍数', 'min="0.01" max="25" step="any"'],
+    ['dmi_length', 'DMI / ADX 周期 · 根', 'min="2" max="100" step="1"'],
+    ['max_adverse_di_points', '反向 DI 最大领先 · 点', 'min="0" max="100" step="any"'],
+  ];
   const statusNames = {draft: '草稿', starting: '启动中', running: '运行中', paused: '已暂停', manual_paused: '手动暂停', connection_paused: '行情恢复中', ending: '结束中', stopped: '已结束', error: '异常'};
   const exitNames = {rr15: '固定 1.5R', trail_ema: '1.5R 后 EMA 追踪', ema_slow: '1.5R 后 EMA 变缓退出', ema_turn: '1.5R 后 EMA 转向退出'};
   const opNames = {gt: '大于 >', gte: '大于等于 ≥', lt: '小于 <', lte: '小于等于 ≤', cross_up: '上穿', cross_down: '下穿', between: '位于区间', bullish: 'K线收涨（阳线）', bearish: 'K线收跌（阴线）', wick_above: '整根K在线上方', wick_below: '整根K在线下方'};
@@ -13,9 +27,9 @@
     bootstrap: null, tasks: [], view: 'task', taskId: null, detail: null,
     tab: 'trades', selectedTrade: null, taskRequest: 0, taskBusy: false,
     taskError: '', actionBusy: false, deletingTaskId: null, deletedTaskIds: new Set(), search: '', tradeFilter: 'all',
-    showRsi: true, showPositions: true, wizard: null, editor: null,
+    showOscillator: true, showPositions: true, wizard: null, editor: null,
     charts: null, shellTaskId: null, tabSignature: null, tabUi: new Map(), history: null, focusRequest: 0,
-    lastListRefresh: 0, lastBootstrapRefresh: 0,
+    lastListRefresh: 0, lastBootstrapRefresh: 0, taskListRevision: 0,
   };
   try { state.taskId = localStorage.getItem(STORAGE_KEY); } catch (_) { /* Storage is optional. */ }
   const clone = value => JSON.parse(JSON.stringify(value));
@@ -67,6 +81,23 @@
   function strategies() { return state.bootstrap?.strategies || []; }
   function strategyById(id) { return strategies().find(item => item.id === id); }
   function taskStrategy(task) { return task?.config?.strategy || task?.strategy || {}; }
+
+  function codeRuleSummary(strategy, params = strategy?.params || {}) {
+    if (strategy?.id === KELTNER_DMI_STRATEGY) {
+      const adx = params.adx_enabled ? `ADX < ${params.adx_max}` : '关闭 ADX 过滤';
+      return `周期 ${params.length} · 橙轨 ${params.inner_multiplier} · 蓝轨 ${params.outer_multiplier} · DMI ${params.dmi_length}（反向领先 ≤ ${params.max_adverse_di_points} 点）· ${adx} · 固定 1R`;
+    }
+    return `N=${params.prior_bars} · ${exitNames[params.exit_model] || params.exit_model || '—'}`;
+  }
+
+  function wizardDefaults(strategy) {
+    if (strategy?.kind !== 'code') return {};
+    return clone(strategy.params || emaStrategyDefaults);
+  }
+
+  function wizardDefaultInterval(strategy) {
+    return strategy?.default_interval || '4h';
+  }
   function canDeleteTask(data) { return Boolean(data?.task && ['draft', 'stopped'].includes(data.task.status) && !data.position && !data.pending_order); }
   function rememberTask() {
     try { if (state.taskId) localStorage.setItem(STORAGE_KEY, state.taskId); else localStorage.removeItem(STORAGE_KEY); } catch (_) { /* Optional preference. */ }
@@ -89,10 +120,13 @@
   }
 
   async function bootstrap(initial = false) {
+    const listRevision = state.taskListRevision;
     try {
       const data = await api('/api/bootstrap');
       data.tasks = (data.tasks || []).filter(task => !state.deletedTaskIds.has(task.id));
-      state.bootstrap = data; state.tasks = data.tasks; state.lastBootstrapRefresh = Date.now();
+      if (listRevision === state.taskListRevision) state.tasks = data.tasks;
+      else data.tasks = state.tasks;
+      state.bootstrap = data; state.lastBootstrapRefresh = Date.now();
       statusLabel.textContent = data.market?.error ? '后台已连接 · 行情目录待恢复' : '后台已连接 · 公开行情';
       statusLabel.classList.toggle('is-error', Boolean(data.market?.error));
       statusLabel.title = data.market?.error || '模拟资金在本地记账，不连接交易账户。';
@@ -111,8 +145,10 @@
   }
 
   async function refreshTaskList() {
+    const listRevision = state.taskListRevision;
     try {
       const data = await api('/api/tasks');
+      if (listRevision !== state.taskListRevision) return;
       state.tasks = (data.tasks || []).filter(task => !state.deletedTaskIds.has(task.id)); state.lastListRefresh = Date.now(); renderSidebar();
     } catch (_) { /* The selected task connection displays failures without replacing its last valid data. */ }
   }
@@ -148,7 +184,7 @@
     saveTabUi(document.getElementById('tab-content'));
     destroyCharts();
     state.tabSignature = null;
-    main.innerHTML = `<section id="task-header"></section><div id="task-notice" class="gap-small"></div><section id="kpi-grid" class="kpis" aria-label="当前任务账户摘要"></section><section class="panel chart-panel"><div class="chart-toolbar"><div><h3 id="chart-title"></h3><span id="chart-live-label" class="chart-live-label"></span></div><div class="chart-tools"><label class="checkbox-label"><input type="checkbox" data-toggle="positions" ${state.showPositions ? 'checked' : ''}>交易仓位</label><label class="checkbox-label"><input type="checkbox" data-toggle="rsi" ${state.showRsi ? 'checked' : ''}>RSI</label><button id="history-button" class="button button-small" data-action="chart-history">加载更早K线</button><button class="button button-small" data-action="chart-latest">返回最新</button></div></div><div id="chart-legend" class="chart-legend"></div><div id="history-status" class="chart-history-status" role="status"></div><div id="price-wrap" class="chart-price-wrap"><div id="price-chart" class="price-chart"></div><div id="chart-empty" class="chart-empty"><strong>等待真实行情</strong><span>启动任务后加载历史预热与实时K线。</span></div><svg id="trade-overlay" class="trade-overlay" aria-label="本任务多空交易仓位图"></svg></div><div id="rsi-wrap" class="rsi-wrap"><div id="rsi-chart" class="rsi-chart"></div></div><p class="chart-note">“信号”标记指向刚收盘的关键K；“成交多 / 成交空”标记对应实际开仓所在K，平仓另标“平”。K线标签为开盘时间，详情记录实际信号与成交时间。未收盘指标随行情变化，仅供预览；信号仍收盘确认。</p></section><div class="tabs" role="tablist" aria-label="任务详情">${[['trades', '交易明细'], ['account', '账户'], ['config', '规则与配置'], ['logs', '日志']].map(([id, label]) => `<button class="tab" id="tab-${id}" data-tab="${id}" role="tab" aria-controls="tab-content" aria-selected="${state.tab === id}">${label}</button>`).join('')}</div><section id="tab-content" class="tab-content" role="tabpanel" aria-labelledby="tab-${state.tab}"></section>`;
+    main.innerHTML = `<section id="task-header"></section><div id="task-notice" class="gap-small"></div><section id="kpi-grid" class="kpis" aria-label="当前任务账户摘要"></section><section class="panel chart-panel"><div class="chart-toolbar"><div><h3 id="chart-title"></h3><span id="chart-live-label" class="chart-live-label"></span></div><div class="chart-tools"><label class="checkbox-label"><input type="checkbox" data-toggle="positions" ${state.showPositions ? 'checked' : ''}>交易仓位</label><label id="oscillator-toggle" class="checkbox-label" hidden><input type="checkbox" data-toggle="oscillator" ${state.showOscillator ? 'checked' : ''}><span></span></label><button id="history-button" class="button button-small" data-action="chart-history">加载更早K线</button><button class="button button-small" data-action="chart-latest">返回最新</button></div></div><div id="chart-legend" class="chart-legend"></div><div id="history-status" class="chart-history-status" role="status"></div><div id="price-wrap" class="chart-price-wrap"><div id="price-chart" class="price-chart"></div><div id="chart-empty" class="chart-empty"><strong>等待真实行情</strong><span>启动任务后加载历史预热与实时K线。</span></div><svg id="trade-overlay" class="trade-overlay" aria-label="本任务多空交易仓位图"></svg></div><div id="rsi-wrap" class="rsi-wrap"><div id="rsi-chart" class="rsi-chart"></div></div><p class="chart-note">“信号”标记指向刚收盘的关键K；“成交多 / 成交空”标记对应实际开仓所在K，平仓另标“平”。K线标签为开盘时间，详情记录实际信号与成交时间。未收盘指标随行情变化，仅供预览；信号仍收盘确认。</p></section><div class="tabs" role="tablist" aria-label="任务详情">${[['trades', '交易明细'], ['account', '账户'], ['config', '规则与配置'], ['logs', '日志']].map(([id, label]) => `<button class="tab" id="tab-${id}" data-tab="${id}" role="tab" aria-controls="tab-content" aria-selected="${state.tab === id}">${label}</button>`).join('')}</div><section id="tab-content" class="tab-content" role="tabpanel" aria-labelledby="tab-${state.tab}"></section>`;
     createCharts();
   }
 
@@ -159,28 +195,44 @@
     const ending = Boolean(task.end_requested || task.pause_reason === 'ending');
     const manualPause = task.pause_reason === 'manual' || task.manual_paused;
     const connectionPause = task.status === 'paused' && task.pause_reason === 'connection' && !manualPause && !ending;
+    const canForceStop = ['starting', 'running', 'paused', 'error'].includes(task.status);
+    const restartable = task.status === 'stopped' && task.can_restart;
     let buttons = `<button class="button" data-action="copy-task"${busy}>复制配置</button>`;
     if (task.status === 'draft') buttons += `<button class="button" data-action="edit-draft"${busy}>继续配置</button><button class="button button-primary" data-action="task-start"${busy}>启动模拟</button>`;
     if ((task.status === 'running' || connectionPause) && !ending) buttons += `<button class="button" data-action="task-pause"${busy}>暂停模拟</button>`;
     if (task.status === 'paused' && !ending && !connectionPause) buttons += `<button class="button button-primary" data-action="task-resume"${busy}>恢复模拟</button>`;
     if (task.status === 'error' && !ending) buttons += `<button class="button" data-action="task-start"${busy}>重试连接 / 恢复初始化</button>`;
     if (['running', 'paused', 'error'].includes(task.status) && !ending) buttons += `<button class="button" data-action="task-stop"${busy}>结束任务</button>`;
-    if (data.position || data.pending_order) buttons += `<button class="button button-danger" data-action="task-close"${busy}>平仓并结束</button>`;
+    if (['running', 'paused', 'error'].includes(task.status) && (data.position || data.pending_order) && !data.pending_exit) {
+      buttons += `<button class="button button-danger" data-action="task-close"${busy}>平仓并结束</button>`;
+    }
+    if (canForceStop) buttons += `<button class="button button-danger" data-action="task-force_stop"${busy}>强制结束</button>`;
+    if (restartable) buttons += `<button class="button button-primary" data-action="task-restart"${busy}>重新启动</button>`;
     if (canDeleteTask(data)) buttons += `<button class="button button-danger" data-action="delete-task"${busy}>${state.deletingTaskId === task.id ? '正在删除…' : '删除任务'}</button>`;
-    document.getElementById('task-header').innerHTML = `<div class="eyebrow">独立模拟任务 / ${esc(task.symbol)} · ${esc(task.interval)}</div><div class="row"><div class="actions"><h1>${esc(task.name)}</h1>${statusBadge(displayStatus(task))}</div><div class="actions">${buttons}</div></div><p class="subtitle">${esc(strategy.name || '策略')} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '手动策略' : '代码策略'}${strategy.params?.prior_bars ? ` · N=${esc(strategy.params.prior_bars)}` : ''}${strategy.params?.exit_model ? ` · ${esc(exitNames[strategy.params.exit_model] || strategy.params.exit_model)}` : ''} · ${task.started_at_ms ? `开始于 ${fullDate(task.started_at_ms)}` : '尚未启动'}</p>`;
+    document.getElementById('task-header').innerHTML = `<div class="eyebrow">独立模拟任务 / ${esc(task.symbol)} · ${esc(task.interval)}</div><div class="row"><div class="actions"><h1>${esc(task.name)}</h1>${statusBadge(displayStatus(task))}<button class="button button-small" type="button" data-action="rename-task"${busy}>改名</button></div><div class="actions">${buttons}</div></div><p class="subtitle">${esc(strategy.name || '策略')} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '手动策略' : '代码策略'}${strategy.kind === 'code' && strategy.params ? ` · ${esc(codeRuleSummary(strategy))}` : ''} · ${task.started_at_ms ? `开始于 ${fullDate(task.started_at_ms)}` : '尚未启动'}</p>`;
     const connection = task.connection || {};
     let notice = '';
     if (state.taskError) notice = `<div class="notice error">页面与后台连接中断：${esc(state.taskError)} 下方保留最后一次成功读取的数据。</div>`;
     else if (task.status === 'draft') notice = '<div class="notice">这是已保存的草稿。启动后才会接收行情并等待新的实时交易信号；历史预热不会补开历史订单。</div>';
+    else if (task.status === 'stopped') {
+      const heading = task.stop_mode === 'force' ? '任务已强制结束。' : '任务已结束。';
+      const stoppedAt = task.stopped_at_ms ? `结束时间 ${fullDate(task.stopped_at_ms)}。` : '';
+      const checkpoint = task.stop_checkpoint_ms ? `计算保留至 ${fullDate(task.stop_checkpoint_ms)}。` : '';
+      const preserved = data.position || data.pending_order ? '账户、持仓和待成交状态已保留。' : '账户和交易记录已保留。';
+      const restart = restartable ? '重新启动后会从上次计算位置补算至今，再接回实时模拟。' : '';
+      notice = `<div class="notice">${heading}${stoppedAt}${checkpoint}${preserved}${restart}</div>`;
+    }
     else if (connectionPause) notice = '<div class="notice warning">行情恢复中：正在校验历史逐笔成交与K线，按时间顺序补算交易、持仓和账户。数据完整后一起更新；缺失时保持恢复中并重试。此时也可暂停模拟；恢复时会从暂停位置继续补算。</div>';
     else if (task.status === 'paused' && manualPause && !ending) notice = '<div class="notice">模拟已暂停：账户、持仓和策略计算保留在暂停位置，图表可继续查看行情。点击“恢复模拟”后，会补算暂停期间的交易、费用和账户变动，再接回实时模拟。</div>';
-    else if (connection.message || !['connected', 'live', 'ok', 'healthy', 'running'].includes(connection.status)) notice = `<div class="notice ${task.status === 'error' || connection.status === 'error' ? 'error' : 'warning'}">${esc(connection.message || (task.status === 'stopped' ? '任务已结束，保留账户与历史记录。' : '正在等待或恢复行情。'))}</div>`;
+    else if (connection.message || !['connected', 'live', 'ok', 'healthy', 'running'].includes(connection.status)) notice = `<div class="notice ${task.status === 'error' || connection.status === 'error' ? 'error' : 'warning'}">${esc(connection.message || '正在等待或恢复行情。')}</div>`;
     if (task.recovery_in_progress) {
       const progress = task.replay_progress;
       notice += `<div class="notice gap-small">${progress ? `历史补算至 ${msDate(progress.through_ms)}，本轮目标 ${msDate(progress.target_ms)}；已处理 ${number(progress.quotes, 0)} 笔聚合成交。` : '历史补算完成前保留上次完整账户。'} 暂停会保留当前计算位置，恢复后补算期间的策略交易；结束和平仓按操作时间生效。</div>`;
     }
-    if (data.pending_order) notice += `<div class="notice gap-small">${manualPause && !ending ? '待成交订单保留在暂停位置，恢复时按历史价格顺序补算。' : '有模拟订单等待后续有效价格成交。信号价与最终模拟成交价可能不同。'}</div>`;
-    if (data.pending_exit || (task.end_requested && data.position)) notice += `<div class="notice gap-small">${data.pending_exit ? '已请求平仓，等待下一笔有效实时报价。' : '已停止开新仓；现有持仓退出后结束任务。'}</div>`;
+    if (task.status !== 'stopped') {
+      if (data.pending_order) notice += `<div class="notice gap-small">${manualPause && !ending ? '待成交订单保留在暂停位置，恢复时按历史价格顺序补算。' : '有模拟订单等待后续有效价格成交。信号价与最终模拟成交价可能不同。'}</div>`;
+      if (data.pending_exit || (task.end_requested && data.position)) notice += `<div class="notice gap-small">${data.pending_exit ? '已请求平仓，等待下一笔有效实时报价。' : '已停止开新仓；现有持仓退出后结束任务。'}</div>`;
+    }
     document.getElementById('task-notice').innerHTML = notice;
     document.getElementById('kpi-grid').innerHTML = [
       ['当前权益', account.equity, '余额 + 浮动盈亏', ''], ['账户余额', account.balance, '含已发生费用的资金余额', ''],
@@ -300,7 +352,7 @@
 
   function renderConfig(container) {
     const task = state.detail.task, config = task.config || {}, strategy = config.strategy || {}, account = config.account || {};
-    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd><dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section><section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>休眠、断线、重启或手动恢复模拟后，按真实历史聚合成交与K线顺序补算交易、费用、持仓、余额和权益；完整校验后更新账户。暂停冻结计算位置，恢复仍会补算暂停期间的策略交易。</li><li>历史成交缺失时保持恢复中并重试，不用K线高低价猜测触价顺序。补算交易保留来源和补算时间；旧版已经跳过的缺口不静默覆盖。</li></ul>${task.last_replay ? `<p class="form-note">最近历史补算：${fullDate(task.last_replay.from_ms)} ～ ${fullDate(task.last_replay.through_ms)}，${number(task.last_replay.quotes, 0)} 笔聚合成交、${number(task.last_replay.bars, 0)} 根K线；完成于 ${fullDate(task.last_replay.completed_at_ms)}。</p>` : ''}${task.replay_baseline_ms ? `<p class="form-note">账户补算基线：${fullDate(task.replay_baseline_ms)}。旧版已跳过的缺口若需重建，应另建隔离回测，不叠加改写当前账户。</p>` : ''}${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
+    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd>${strategy.kind === 'code' ? `<dt>交易规则</dt><dd>${esc(codeRuleSummary(strategy))}</dd>` : ''}<dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section><section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>休眠、断线、重启或手动恢复模拟后，按真实历史聚合成交与K线顺序补算交易、费用、持仓、余额和权益；完整校验后更新账户。暂停冻结计算位置，恢复仍会补算暂停期间的策略交易。</li><li>历史成交缺失时保持恢复中并重试，不用K线高低价猜测触价顺序。补算交易保留来源和补算时间；旧版已经跳过的缺口不静默覆盖。</li></ul>${task.last_replay ? `<p class="form-note">最近历史补算：${fullDate(task.last_replay.from_ms)} ～ ${fullDate(task.last_replay.through_ms)}，${number(task.last_replay.quotes, 0)} 笔聚合成交、${number(task.last_replay.bars, 0)} 根K线；完成于 ${fullDate(task.last_replay.completed_at_ms)}。</p>` : ''}${task.replay_baseline_ms ? `<p class="form-note">账户补算基线：${fullDate(task.replay_baseline_ms)}。旧版已跳过的缺口若需重建，应另建隔离回测，不叠加改写当前账户。</p>` : ''}${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
   }
 
   function renderLogs(container) {
@@ -322,11 +374,16 @@
       step: 0, editId: edit ? task.id : null,
       name: task ? `${task.name}${edit ? '' : ' · 对照'}` : '',
       symbol: task?.symbol || (state.bootstrap?.market?.symbols || []).find(item => item.symbol === 'ETHUSDT')?.symbol || state.bootstrap?.market?.symbols?.[0]?.symbol || '',
-      interval: task?.interval || '4h', strategyId: strategy?.id || '',
+      interval: task?.interval || wizardDefaultInterval(strategy), strategyId: strategy?.id || '',
       strategySnapshot: config.strategy ? clone(config.strategy) : null,
-      params: clone(config.strategy?.params || {prior_bars: 3, exit_model: 'rr15'}),
+      intervalCustomized: Boolean(task),
+      legacyDmiInterval: edit && config.strategy?.id === KELTNER_DMI_STRATEGY ? task.interval : null,
+      params: {...wizardDefaults(strategy), ...clone(config.strategy?.params || {})},
       account: clone(config.account || state.bootstrap?.defaults?.account || {}), error: '', busy: false,
     };
+    if (strategy?.id === KELTNER_DMI_STRATEGY && !state.wizard.legacyDmiInterval) {
+      state.wizard.interval = wizardDefaultInterval(strategy);
+    }
     leaveTaskView('wizard'); renderSidebar(); renderWizard();
   }
 
@@ -341,15 +398,54 @@
     main.innerHTML = `<div class="eyebrow">${wizard.editId ? '继续配置草稿' : '创建模拟任务'} / 独立账户</div><div class="row"><h1>配置一次，独立运行</h1><button class="button" data-action="cancel-wizard" ${wizard.busy ? 'disabled' : ''}>取消</button></div><div class="stepper">${labels.map((label, i) => `<div class="step" ${wizard.step === i ? 'aria-current="step"' : ''}><b>${i + 1}</b>${label}</div>`).join('')}</div><div class="panel wizard-body">${wizardBody()}</div>${wizard.error ? `<div class="form-error" role="alert">${esc(wizard.error)}</div>` : ''}<div class="wizard-footer"><button class="button" data-action="wizard-back" ${wizard.step === 0 || wizard.busy ? 'disabled' : ''}>上一步</button><div class="actions">${wizard.step === 3 ? `<button class="button" data-action="save-draft" ${wizard.busy ? 'disabled' : ''}>保存草稿</button><button class="button button-primary" data-action="start-new" ${wizard.busy ? 'disabled' : ''}>${wizard.busy ? '正在保存…' : '保存并启动模拟'}</button>` : `<button class="button button-primary" data-action="wizard-next">下一步</button>`}</div></div><p class="form-note">策略条件与资金配置分别保存。启动前仅保存草稿，不产生模拟订单。</p>`;
   }
 
+  function wizardCodeFields(strategy, params) {
+    if (strategy.id === KELTNER_DMI_STRATEGY) {
+      const fields = dmiFields.map(([key, label, bounds]) =>
+        `<label class="field"><span>${label}</span><input type="number" ${bounds} data-wizard-param="${key}" value="${esc(params[key])}"></label>`
+      );
+      return `<div class="field-grid gap">
+        ${fields.join('')}
+        <div class="field">
+          <label class="checkbox-label"><input type="checkbox" data-wizard-param="adx_enabled" aria-controls="wizard-adx-limit" ${params.adx_enabled ? 'checked' : ''}>启用 ADX 过滤</label>
+          <label class="field" id="wizard-adx-limit" ${params.adx_enabled ? '' : 'hidden'}><span>ADX 必须低于 · 点</span><input type="number" min="0.01" max="100" step="any" data-wizard-param="adx_max" value="${esc(params.adx_max)}"></label>
+        </div>
+      </div>
+      <p class="form-note">收盘越过蓝轨后，等待关键 K 收回橙轨，再检查 DMI。止损取触发至关键 K 的区间极值，止盈固定为 1R。</p>`;
+    }
+    return `<div class="field-grid gap">
+      <label class="field"><span>交叉前连续同向根数 N</span><select data-wizard-param="prior_bars">${selectedOptions([3, 4, 5, 6, 7, 8, 9, 10], params.prior_bars)}</select><small>含交叉当根实际检查 N+1 次变化；下一根起寻找关键K。</small></label>
+      <label class="field"><span>退出方式</span><select data-wizard-param="exit_model">${selectedOptions(Object.entries(exitNames), params.exit_model)}</select><small>四种退出独立运行，保留代码策略完整语义。</small></label>
+    </div><p class="form-note">固定指标：橙色 EMA10、白色 SMA10、Wilder RSI14。斜率与等待状态由代码处理。</p>`;
+  }
+
+  function validateCodeParameters(strategy, params) {
+    if (strategy?.id !== KELTNER_DMI_STRATEGY) return '';
+    if (!Number.isInteger(params.length) || params.length < 2 || params.length > 500) return '肯特纳周期须为 2–500 根的整数。';
+    if (!Number.isInteger(params.dmi_length) || params.dmi_length < 2 || params.dmi_length > 100) return 'DMI / ADX 周期须为 2–100 根的整数。';
+    if (!finite(params.inner_multiplier) || !finite(params.outer_multiplier) ||
+        params.inner_multiplier < 0.01 || params.outer_multiplier > 25 || params.outer_multiplier <= params.inner_multiplier) {
+      return '橙轨和蓝轨倍数须介于 0.01–25，蓝轨倍数须大于橙轨。';
+    }
+    if (!finite(params.max_adverse_di_points) || params.max_adverse_di_points < 0 || params.max_adverse_di_points > 100) {
+      return '反向 DI 最大领先须介于 0–100 点。';
+    }
+    if (!finite(params.adx_max) || params.adx_max < 0.01 || params.adx_max > 100) return 'ADX 阈值须介于 0.01–100。';
+    return '';
+  }
+
   function wizardBody() {
     const wizard = state.wizard, strategy = wizardStrategy(), account = wizard.account;
-    if (wizard.step === 0) return `<h3>选择一个已保存的策略版本</h3><div class="choice-grid">${strategies().map(item => `<button class="choice" data-wizard-strategy="${esc(item.id)}" aria-pressed="${wizard.strategyId === item.id}"><span class="pill">${item.kind === 'manual' ? '网页手动编排' : '代码策略'} · v${esc(item.version)}</span><strong>${esc(item.name)}</strong><p>${esc(item.description || (item.kind === 'manual' ? manualSummary(item.definition) : '使用完整代码规则，公开参数可在下方配置。'))}</p></button>`).join('')}</div>${!strategies().length ? '<p class="form-note">请先到策略库创建一个简单策略。</p><button class="button gap-small" data-action="new-strategy">创建简单策略</button>' : ''}${strategy?.kind === 'code' ? `<div class="field-grid gap"><label class="field"><span>交叉前连续同向根数 N</span><select data-wizard-param="prior_bars">${selectedOptions([3, 4, 5, 6, 7, 8, 9, 10], wizard.params.prior_bars)}</select><small>含交叉当根实际检查 N+1 次变化；下一根起寻找关键K。</small></label><label class="field"><span>退出方式</span><select data-wizard-param="exit_model">${selectedOptions(Object.entries(exitNames), wizard.params.exit_model)}</select><small>四种退出独立运行，保留代码策略完整语义。</small></label></div><p class="form-note">固定指标：橙色 EMA10、白色 SMA10、Wilder RSI14。斜率与等待状态由代码处理。</p>` : strategy ? `<div class="notice gap">${esc(manualSummary(strategy.definition))}</div><p class="form-note">需要改变交易条件时，在策略库保存新版本；资金与币种在后续步骤配置。</p>` : ''}`;
+    if (wizard.step === 0) return `<h3>选择一个已保存的策略版本</h3><div class="choice-grid">${strategies().map(item => `<button class="choice" data-wizard-strategy="${esc(item.id)}" aria-pressed="${wizard.strategyId === item.id}"><span class="pill">${item.kind === 'manual' ? '网页手动编排' : '代码策略'} · v${esc(item.version)}</span><strong>${esc(item.name)}</strong><p>${esc(item.description || (item.kind === 'manual' ? manualSummary(item.definition) : '使用完整代码规则，公开参数可在下方配置。'))}</p></button>`).join('')}</div>${!strategies().length ? '<p class="form-note">请先到策略库创建一个简单策略。</p><button class="button gap-small" data-action="new-strategy">创建简单策略</button>' : ''}${strategy?.kind === 'code' ? wizardCodeFields(strategy, wizard.params) : strategy ? `<div class="notice gap">${esc(manualSummary(strategy.definition))}</div><p class="form-note">需要改变交易条件时，在策略库保存新版本；资金与币种在后续步骤配置。</p>` : ''}`;
     if (wizard.step === 1) {
       const symbols = state.bootstrap?.market?.symbols || [];
-      return `<h3>选择验证市场</h3><div class="field-grid gap"><label class="field"><span>币种 · Binance USDT 永续</span><input data-wizard="symbol" list="contract-symbols" value="${esc(wizard.symbol)}" placeholder="例如 ETHUSDT" autocomplete="off" maxlength="30"><datalist id="contract-symbols">${symbols.map(item => `<option value="${esc(item.symbol)}">${esc(item.base_asset || '')}</option>`).join('')}</datalist><small>${symbols.length ? `可搜索 ${symbols.length} 个公开合约；仅做模拟交易。` : '行情目录暂不可用，可填写合约代码，启动时由后台核验。'}</small></label><label class="field"><span>策略运行周期</span><select data-wizard="interval">${selectedOptions(state.bootstrap?.intervals || ['1m', '5m', '15m', '30m', '1h', '4h', '1d'], wizard.interval)}</select><small>指标周期以当前K线根数计算，不是日历天。</small></label></div><div class="gap">${inputField('任务名称', 'name', wizard.name, 'maxlength="80" placeholder="例如 ETH · 均线对照A"')}</div>${state.bootstrap?.market?.error ? `<div class="notice warning gap">行情目录状态：${esc(state.bootstrap.market.error)}</div>` : ''}`;
+      const isDmi = strategy?.id === KELTNER_DMI_STRATEGY;
+      const intervals = isDmi ? [...new Set([wizardDefaultInterval(strategy), wizard.legacyDmiInterval].filter(Boolean))] :
+        state.bootstrap?.intervals || ['1m', '5m', '15m', '30m', '1h', '4h', '1d'];
+      const intervalHint = isDmi ? '双肯特纳 DMI 逆势的新任务固定使用 1 小时。' : '指标周期按当前 K 线根数计算。';
+      return `<h3>选择验证市场</h3><div class="field-grid gap"><label class="field"><span>币种 · Binance USDT 永续</span><input data-wizard="symbol" list="contract-symbols" value="${esc(wizard.symbol)}" placeholder="例如 ETHUSDT" autocomplete="off" maxlength="30"><datalist id="contract-symbols">${symbols.map(item => `<option value="${esc(item.symbol)}">${esc(item.base_asset || '')}</option>`).join('')}</datalist><small>${symbols.length ? `可搜索 ${symbols.length} 个公开合约；仅做模拟交易。` : '行情目录暂不可用，可填写合约代码，启动时由后台核验。'}</small></label><label class="field"><span>策略运行周期</span><select data-wizard="interval" ${intervals.length === 1 ? 'disabled' : ''}>${selectedOptions(intervals, wizard.interval)}</select><small>${intervalHint}</small></label></div><div class="gap">${inputField('任务名称', 'name', wizard.name, 'maxlength="80" placeholder="例如 ETH · 均线对照A"')}</div>${state.bootstrap?.market?.error ? `<div class="notice warning gap">行情目录状态：${esc(state.bootstrap.market.error)}</div>` : ''}`;
     }
     if (wizard.step === 2) return `<h3>设置这个任务的独立资金</h3><div class="field-grid gap">${inputField('初始本金 · USDT', 'account.initial_capital', account.initial_capital, 'type="number" min="0.01" step="any"')}<label class="field"><span>每笔金额的含义</span><select data-wizard="account.sizing">${selectedOptions([['margin', '每笔保证金'], ['notional', '每笔目标名义金额']], account.sizing || 'margin')}</select><small>保证金 × 杠杆 = 目标名义金额。</small></label>${inputField(`${account.sizing === 'notional' ? '每笔目标名义金额' : '每笔保证金'} · USDT`, 'account.order_amount', account.order_amount, 'type="number" min="0.01" step="any"')}${inputField('杠杆 · 倍', 'account.leverage', account.leverage, 'type="number" min="1" step="1"')}${inputField('单边手续费 · %', 'account.fee_percent', account.fee_percent, 'type="number" min="0" max="99" step="any"', '例如 0.05 表示单边万分之五。')}${inputField('不利滑点 · ticks', 'account.slippage_ticks', account.slippage_ticks, 'type="number" min="0" step="1"', '按当前合约最小价格跳动计算。')}</div><div id="sizing-preview" class="notice gap">${sizingPreview(account)}</div><p class="form-note">每笔金额固定，不随账户盈利自动复利。最终数量按合约步长向下取整；资金不足时记录拒单原因。</p>`;
-    return `<h3>核对本次独立实验</h3><dl class="summary-list gap"><dt>任务名称</dt><dd>${esc(wizard.name)}</dd><dt>策略 / 版本</dt><dd>${esc(strategy?.name || '')} · v${esc(strategy?.version || '')} · ${strategy?.kind === 'manual' ? '手动编排' : '代码部署'}</dd><dt>市场 / 周期</dt><dd>${esc(wizard.symbol)} / ${esc(wizard.interval)}</dd><dt>交易规则</dt><dd>${esc(strategy?.kind === 'code' ? `N=${wizard.params.prior_bars} · ${exitNames[wizard.params.exit_model]}` : manualSummary(strategy?.definition))}</dd><dt>独立本金</dt><dd>${number(account.initial_capital)} USDT</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT · ${price(account.leverage)} 倍杠杆</dd><dt>实际资金含义</dt><dd>${sizingPreview(account)}</dd><dt>单边费用</dt><dd>手续费 ${price(account.fee_percent)}% · 不利滑点 ${price(account.slippage_ticks)} ticks</dd></dl><div class="notice gap">${esc(state.bootstrap?.app?.execution_note || '启动后接入实时行情，历史仅做预热；收盘信号在下一笔有效报价模拟成交。')} 当前不计资金费、标记价触发和强平。</div><p class="form-note">保存草稿仅记录设置；启动后后台独立运行。关闭网页不会停止仍在运行的后台。</p>`;
+    return `<h3>核对本次独立实验</h3><dl class="summary-list gap"><dt>任务名称</dt><dd>${esc(wizard.name)}</dd><dt>策略 / 版本</dt><dd>${esc(strategy?.name || '')} · v${esc(strategy?.version || '')} · ${strategy?.kind === 'manual' ? '手动编排' : '代码部署'}</dd><dt>市场 / 周期</dt><dd>${esc(wizard.symbol)} / ${esc(wizard.interval)}</dd><dt>交易规则</dt><dd>${esc(strategy?.kind === 'code' ? codeRuleSummary(strategy, wizard.params) : manualSummary(strategy?.definition))}</dd><dt>独立本金</dt><dd>${number(account.initial_capital)} USDT</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT · ${price(account.leverage)} 倍杠杆</dd><dt>实际资金含义</dt><dd>${sizingPreview(account)}</dd><dt>单边费用</dt><dd>手续费 ${price(account.fee_percent)}% · 不利滑点 ${price(account.slippage_ticks)} ticks</dd></dl><div class="notice gap">${esc(state.bootstrap?.app?.execution_note || '启动后接入实时行情，历史仅做预热；收盘信号在下一笔有效报价模拟成交。')} 当前不计资金费、标记价触发和强平。</div><p class="form-note">保存草稿仅记录设置；启动后后台独立运行。关闭网页不会停止仍在运行的后台。</p>`;
   }
 
   function sizingPreview(account) {
@@ -361,11 +457,16 @@
 
   function validateWizard(step = state.wizard.step) {
     const wizard = state.wizard, account = wizard.account;
-    if (step >= 0 && !wizardStrategy()) return '请选择一个已保存的策略。';
+    const strategy = wizardStrategy();
+    if (!strategy) return '请选择一个已保存的策略。';
+    const paramError = validateCodeParameters(strategy, wizard.params);
+    if (paramError) return paramError;
     if (step >= 1) {
       if (!wizard.name.trim()) return '请填写任务名称。';
       if (!/^[A-Z0-9]+USDT$/.test(wizard.symbol)) return '请填写大写的 USDT 永续合约代码，例如 ETHUSDT。';
       if (!(state.bootstrap?.intervals || []).includes(wizard.interval)) return '请选择支持的K线周期。';
+      if (strategy.id === KELTNER_DMI_STRATEGY && wizard.interval !== wizardDefaultInterval(strategy) &&
+          wizard.interval !== wizard.legacyDmiInterval) return '双肯特纳 DMI 逆势任务的周期须为 1h。';
     }
     if (step >= 2) {
       for (const key of ['initial_capital', 'order_amount', 'leverage']) if (!finite(account[key]) || Number(account[key]) <= 0) return '本金、每笔金额和杠杆必须大于0。';
@@ -706,19 +807,39 @@
         let line = context.lines.get(indicator.id);
         if (!line) {
           const target = pane === 'rsi' ? context.rsiChart : context.chart;
-          const series = target.addLineSeries({priceFormat: pane === 'rsi' ? {type: 'price', precision: 2, minMove: 0.01} : priceFormat, color: indicatorColor(indicator), lineWidth: 2, title: indicator.name || indicator.id, priceLineVisible: false, lastValueVisible: false});
+          const momentum = pane === 'rsi' && ['DMI', 'ADX'].includes(indicator.type);
+          const series = target.addLineSeries({
+            priceFormat: pane === 'rsi' ? {type: 'price', precision: 2, minMove: 0.01} : priceFormat,
+            color: indicatorColor(indicator), lineWidth: 2, title: indicator.name || indicator.id,
+            priceLineVisible: false, lastValueVisible: false,
+            ...(momentum ? {autoscaleInfoProvider: () => ({priceRange: {minValue: 0, maxValue: 100}})} : {}),
+          });
           line = {series, pane, target, data: []}; context.lines.set(indicator.id, line);
-          if (pane === 'rsi') for (const level of [30, 50, 70]) series.createPriceLine({price: level, color: chartTheme().grid, lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: ''});
+          const params = taskStrategy(data.task).params || {};
+          const levels = pane !== 'rsi' ? [] : indicator.type === 'RSI' ? [30, 50, 70] :
+            indicator.type === 'ADX' && params.adx_enabled && finite(params.adx_max) ? [Number(params.adx_max)] : [];
+          for (const level of levels) series.createPriceLine({
+            price: level, color: indicator.type === 'ADX' ? indicatorColor(indicator) : chartTheme().grid,
+            lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: '',
+          });
         }
         line.data = cleanPoints(indicator.data);
         const values = new Map(line.data.map(point => [point.time, point.value]));
         line.series.setData(pane === 'rsi' ? points.map(point => values.has(point.time) ? {time: point.time, value: values.get(point.time)} : {time: point.time}) : line.data);
       }
       for (const [id, line] of context.lines) if (!alive.has(id)) { line.target.removeSeries(line.series); context.lines.delete(id); }
-      const showRsi = state.showRsi && [...context.lines.values()].some(line => line.pane === 'rsi');
-      if (!showRsi && context.hoverPane === 'rsi') { context.hoverTime = null; context.hoverPane = null; }
-      document.getElementById('rsi-wrap').hidden = !showRsi;
-      context.chart.applyOptions({timeScale: {visible: !showRsi}});
+      const oscillators = cached.indicators.filter(indicator => indicator.pane === 'rsi');
+      const hasAdx = oscillators.some(indicator => indicator.type === 'ADX');
+      const hasDmi = oscillators.some(indicator => indicator.type === 'DMI');
+      const oscillatorName = hasAdx ? (hasDmi ? 'DMI / ADX' : 'ADX') : hasDmi ? 'DMI' : 'RSI';
+      const oscillatorToggle = document.getElementById('oscillator-toggle');
+      oscillatorToggle.hidden = !oscillators.length;
+      oscillatorToggle.querySelector('span').textContent = oscillatorName;
+      const showOscillator = state.showOscillator && oscillators.length > 0;
+      if (!showOscillator && context.hoverPane === 'rsi') { context.hoverTime = null; context.hoverPane = null; }
+      document.getElementById('rsi-wrap').hidden = !showOscillator;
+      document.getElementById('rsi-chart').setAttribute('aria-label', oscillatorName);
+      context.chart.applyOptions({timeScale: {visible: !showOscillator}});
       const markers = [];
       const pointTimes = new Set(points.map(point => point.time));
       for (const trade of allChartTrades(data)) {
@@ -836,15 +957,90 @@
     const task = state.detail.task, id = task.id;
     if (action === 'stop' && !window.confirm('结束任务将停止开新仓。已有持仓继续执行退出规则，平仓后停止行情订阅。确认结束？')) return;
     if (action === 'close' && !window.confirm('将请求在下一笔有效实时报价平仓，并结束任务。最终成交价格由当时报价决定。确认？')) return;
+    if (action === 'force_stop' && !window.confirm('立即结束模拟并保存账户、持仓和策略状态。重新启动后会从保存的计算位置补算至今。确认强制结束？')) return;
     state.actionBusy = true; updateTaskView();
     try {
       await api(`/api/tasks/${encodeURIComponent(id)}/action`, {method: 'POST', body: JSON.stringify({action})});
       if (state.taskId === id && state.view === 'task') await loadTask(true);
       await refreshTaskList();
-      notify({start: '已提交启动，请查看行情状态。', pause: '已暂停模拟；账户和策略保留在暂停位置，恢复后补算期间交易。', resume: '已提交恢复模拟，将先补算暂停期间的交易和账户。', stop: '已提交结束任务；已有持仓按退出规则处理。', close: '已请求下一笔有效报价平仓并结束。'}[action] || '操作已提交。');
+      notify({
+        start: '已提交启动，请查看行情状态。',
+        pause: '已暂停模拟；账户和策略保留在暂停位置，恢复后补算期间交易。',
+        resume: '已提交恢复模拟，将先补算暂停期间的交易和账户。',
+        stop: '已提交结束任务；已有持仓按退出规则处理。',
+        close: '已请求下一笔有效报价平仓并结束。',
+        force_stop: '已强制结束模拟，保存账户、持仓和策略状态。',
+        restart: '已提交重新启动，将从上次计算位置补算至今。',
+      }[action] || '操作已提交。');
     } catch (error) { notify(error.message, true); }
     finally { state.actionBusy = false; if (state.view === 'task' && state.detail && state.taskId === id) updateTaskView(); }
   }
+
+  function openTaskRename() {
+    if (state.actionBusy || !state.detail || renameDialog.open) return;
+    const task = state.detail.task;
+    renameDialog.dataset.taskId = task.id;
+    renameDialog.dataset.originalName = task.name;
+    renameInput.value = task.name;
+    renameError.hidden = true;
+    renameDialog.showModal();
+    renameInput.select();
+  }
+
+  async function saveTaskRename(event) {
+    event.preventDefault();
+    if (renameSave.disabled) return;
+    const {taskId, originalName} = renameDialog.dataset;
+    const name = renameInput.value.trim();
+    if (!name || [...name].length > 200) {
+      renameError.textContent = '请输入 1 至 200 个字符的任务名称。';
+      renameError.hidden = false;
+      renameInput.focus();
+      return;
+    }
+    if (name === originalName) {
+      renameDialog.close();
+      return;
+    }
+    renameError.hidden = true;
+    renameSave.disabled = renameCancel.disabled = renameInput.disabled = true;
+    renameSave.textContent = '保存中…';
+    try {
+      const result = await api(`/api/tasks/${encodeURIComponent(taskId)}/rename`, {
+        method: 'POST', body: JSON.stringify({name}),
+      });
+      if (result.id !== taskId || typeof result.task?.name !== 'string') throw new Error('后台未返回已保存的任务名称。');
+      const savedName = result.task.name;
+      state.taskListRevision++;
+      state.tasks = state.tasks.map(task => task.id === taskId ? {...task, name: savedName} : task);
+      if (state.bootstrap) state.bootstrap.tasks = state.tasks;
+      const isCurrentTask = state.view === 'task' && state.taskId === taskId && state.detail?.task.id === taskId;
+      if (isCurrentTask) {
+        state.taskRequest++;
+        state.taskBusy = false;
+        state.detail.task.name = savedName;
+        if (state.detail.task.config) state.detail.task.config.name = savedName;
+        updateTaskView();
+      }
+      renderSidebar();
+      renameDialog.close();
+      if (isCurrentTask) document.querySelector('[data-action="rename-task"]')?.focus();
+      notify('任务名称已更新。');
+    } catch (error) {
+      renameError.textContent = error.message;
+      renameError.hidden = false;
+    } finally {
+      renameSave.disabled = renameCancel.disabled = renameInput.disabled = false;
+      renameSave.textContent = '保存';
+      if (renameDialog.open) renameInput.focus();
+    }
+  }
+
+  document.getElementById('rename-task-form').addEventListener('submit', saveTaskRename);
+  renameCancel.addEventListener('click', () => renameDialog.close());
+  renameDialog.addEventListener('cancel', event => {
+    if (renameSave.disabled) event.preventDefault();
+  });
 
   async function deleteTask() {
     if (state.actionBusy || !canDeleteTask(state.detail)) return;
@@ -890,7 +1086,20 @@
       if (node && strategy) { node.hidden = !node.hidden; if (!node.hidden) node.innerHTML = jsonBlock(strategy.definition || strategy); }
       return;
     }
-    if (button.dataset.wizardStrategy) { const wizard = state.wizard; wizard.strategyId = button.dataset.wizardStrategy; wizard.strategySnapshot = null; wizard.error = ''; renderWizard(); return; }
+    if (button.dataset.wizardStrategy) {
+      const wizard = state.wizard;
+      const strategy = strategyById(button.dataset.wizardStrategy);
+      if (!strategy || wizard.strategyId === strategy.id) return;
+      wizard.strategyId = strategy.id;
+      wizard.strategySnapshot = null;
+      wizard.params = wizardDefaults(strategy);
+      if (strategy.id === KELTNER_DMI_STRATEGY || !wizard.intervalCustomized) {
+        wizard.interval = wizardDefaultInterval(strategy);
+      }
+      wizard.error = '';
+      renderWizard();
+      return;
+    }
     if (button.dataset.addCondition) { state.editor.definition[button.dataset.addCondition].conditions.push({left: 'close', op: 'gt', right: state.editor.definition.indicators[0]?.id || 0}); renderEditor(); return; }
     if (button.dataset.removeCondition) { const [key, index] = button.dataset.removeCondition.split(':'); state.editor.definition[key].conditions.splice(Number(index), 1); renderEditor(); return; }
     if (button.dataset.removeIndicator !== undefined) {
@@ -910,6 +1119,7 @@
       }
       case 'refresh': bootstrap(!state.bootstrap).then(ok => { if (ok && state.view === 'task' && state.taskId) loadTask(true); }); break;
       case 'new-task': if (state.bootstrap) beginWizard(); else notify('请先连接后台。', true); break;
+      case 'rename-task': openTaskRename(); break;
       case 'retry-task': loadTask(true); break;
       case 'library': renderLibrary(); break;
       case 'new-strategy': beginEditor(); break;
@@ -934,11 +1144,29 @@
     if (element.hasAttribute('data-wizard')) {
       const key = element.dataset.wizard;
       if (key.startsWith('account.')) { const field = key.slice(8); state.wizard.account[field] = field === 'sizing' ? element.value : element.value === '' ? '' : Number(element.value); }
-      else state.wizard[key] = key === 'symbol' ? element.value.trim().toUpperCase() : element.value;
+      else {
+        state.wizard[key] = key === 'symbol' ? element.value.trim().toUpperCase() : element.value;
+        if (key === 'interval') state.wizard.intervalCustomized = true;
+      }
       const preview = document.getElementById('sizing-preview'); if (preview) preview.textContent = sizingPreview(state.wizard.account);
       if (isChange && key === 'account.sizing') renderWizard();
     }
-    if (element.hasAttribute('data-wizard-param')) state.wizard.params[element.dataset.wizardParam] = element.dataset.wizardParam === 'prior_bars' ? Number(element.value) : element.value;
+    if (element.hasAttribute('data-wizard-param')) {
+      const key = element.dataset.wizardParam;
+      if (key === 'adx_enabled') {
+        const enabled = element.checked;
+        state.wizard.params[key] = enabled;
+        const max = state.wizard.params.adx_max;
+        if (!enabled && (!finite(max) || max < 0.01 || max > 100)) {
+          state.wizard.params.adx_max = wizardDefaults(wizardStrategy()).adx_max;
+        }
+        if (isChange) renderWizard();
+      } else if (key === 'exit_model') {
+        state.wizard.params[key] = element.value;
+      } else {
+        state.wizard.params[key] = element.value === '' ? '' : Number(element.value);
+      }
+    }
     if (element.hasAttribute('data-editor-name')) state.editor.name = element.value;
     if (element.hasAttribute('data-indicator-index')) {
       const indicator = state.editor.definition.indicators[Number(element.dataset.indicatorIndex)], field = element.dataset.indicatorField;
@@ -968,7 +1196,8 @@
     }
     if (isChange && element.hasAttribute('data-trade-filter')) { state.tradeFilter = element.value; renderTab(); }
     if (isChange && element.dataset.toggle) {
-      if (element.dataset.toggle === 'rsi') state.showRsi = element.checked; else state.showPositions = element.checked;
+      if (element.dataset.toggle === 'oscillator') state.showOscillator = element.checked;
+      else state.showPositions = element.checked;
       if (state.detail) updateCharts(state.detail);
     }
   }

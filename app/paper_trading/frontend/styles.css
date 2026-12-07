@@ -12,3 +12,14 @@
 .chart-history-status{font-size:10px;color:var(--muted);padding:0 4px;min-height:0}.chart-history-status:not(:empty){padding-bottom:7px}.chart-history-status.negative{color:var(--negative)}.status.ending{color:var(--warning);background:color-mix(in srgb,var(--warning) 10%,var(--surface))}
 .status.manual_paused,.status.connection_paused{color:var(--warning);background:color-mix(in srgb,var(--warning) 10%,var(--surface))}
 .indicator-preview-badge{display:inline-block;margin-left:5px;padding:0 4px;color:var(--warning);background:color-mix(in srgb,var(--warning) 9%,var(--surface));border:1px solid color-mix(in srgb,var(--warning) 25%,var(--line));border-radius:3px;font-size:9px;line-height:1.5}
+.rename-task-dialog {
+  width: min(410px, calc(100% - 28px));
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+.rename-task-dialog::backdrop { background: #10141c80; }
+.rename-task-dialog .actions { justify-content: flex-end; }
