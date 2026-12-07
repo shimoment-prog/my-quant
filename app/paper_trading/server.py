@@ -96,6 +96,7 @@ def handler_for(manager, port):
                         "execution_note": "公开成交价驱动模拟；收盘信号后等待后续价格成交；断线或暂停后回放历史成交补算账户；未计资金费、标记价及强平。"},
                         "intervals": list(INTERVAL_MS), "strategies": manager.strategies(),
                         "tasks": manager.list_tasks(), "market": manager.market,
+                        "notifications": manager.notification_settings(),
                         "defaults": {"account": DEFAULT_ACCOUNT}})
                 if path == "/api/tasks":
                     return self._send({"tasks": manager.list_tasks()})
@@ -139,6 +140,10 @@ def handler_for(manager, port):
                     return self._send(manager.create(body), 201)
                 if path == "/api/strategies":
                     return self._send(manager.save_strategy(body), 201)
+                if path == "/api/notifications/wecom":
+                    return self._send(manager.configure_wecom(body.get("webhook")))
+                if path == "/api/notifications/wecom/test":
+                    return self._send(manager.test_wecom())
                 if path == "/api/market/refresh":
                     threading.Thread(target=manager.refresh_market, daemon=True).start()
                     return self._send({"status": "refreshing"})
@@ -147,6 +152,8 @@ def handler_for(manager, port):
                         return self._send(manager.action(parts[2], body.get("action")))
                     if parts[3] == "rename":
                         return self._send(manager.rename(parts[2], body.get("name")))
+                    if parts[3] == "notifications":
+                        return self._send(manager.set_task_notifications(parts[2], body.get("enabled")))
                     if parts[3] == "copy":
                         return self._send(manager.copy_task(parts[2], body), 201)
                 if len(parts) == 3 and parts[:2] == ["api", "strategies"]:

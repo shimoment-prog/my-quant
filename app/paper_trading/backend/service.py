@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import copy
 from collections import deque
+import logging
+from queue import Empty, Full, Queue
+import sqlite3
 import threading
 import time
 import uuid
@@ -11,6 +14,9 @@ from .engine import (CODE_STRATEGY_ID, KELTNER_DEFAULTS, KELTNER_STRATEGY_ID,
                      INTERVAL_MS, PaperEngine, validate_config, validate_manual, validate_task_name)
 from .market import BinancePublicClient, MarketFeed, MarketDataError
 from .replay import replay, apply_control
+from .wecom import SIGNAL_TTL_MS, WeComError, entry_message, send_message, validate_webhook
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_ACCOUNT = {"initial_capital": 10000, "sizing": "margin", "order_amount": 200,
                    "leverage": 10, "fee_percent": .05, "slippage_ticks": 0}
@@ -54,9 +60,9 @@ def numeric_candle(bar):
 
 
 class Runtime:
-    def __init__(self, task, state=None):
+    def __init__(self, task, state=None, *, legacy_task_names=()):
         self.task = copy.deepcopy(task)
-        self.engine = PaperEngine(task["config"], state)
+        self.engine = PaperEngine(task["config"], state, legacy_task_names=legacy_task_names)
         self.lock = threading.RLock()
         self.replay_lock = threading.Lock()
         self.replay_generation = 0
@@ -69,6 +75,7 @@ class Runtime:
         self.recovery_retry_at = 0.0
         self.start_retry_scheduled = False
         self.deleted = False
+        self.wecom_revision = 0
         self.chart_dirty = copy.deepcopy(self.engine.state["bars"])
 
 
@@ -94,6 +101,10 @@ class Manager:
         self.lock = threading.RLock()
         self.tasks, self.feeds = {}, {}
         self.closed = threading.Event()
+        self.wecom_lock = threading.Lock()
+        self.wecom_webhook = store.read_wecom_webhook()
+        self.wecom_queue = Queue(maxsize=100)
+        self.wecom_thread = None
         self.market = {"symbols": store.get_setting("market_symbols", []), "status": "connecting", "error": None}
         for task, state in self.store.load_tasks():
             migration_events = []
@@ -117,7 +128,8 @@ class Manager:
                 migration_events.append(self._event("replay_enabled", "已启用历史成交补算；此前旧版跳过的缺口不覆盖现有账户",
                     {"baseline_ms": baseline}))
             task["recovery_requires_review"] = False
-            rt = Runtime(task, state)
+            legacy_names = self.store.task_name_history(task["id"]) if state.get("schema_version") == 1 else ()
+            rt = Runtime(task, state, legacy_task_names=legacy_names)
             self.tasks[task["id"]] = rt
             self._save(rt, migration_events)
         if online:
@@ -232,8 +244,93 @@ class Manager:
                 self._save(rt, [self._event("task_renamed", "任务名称已更新",
                                            {"previous_name": previous_name, "name": name})], task=task)
                 rt.task = task
-                rt.engine.config["name"] = name
             return {"id": identifier, "task": self.summary(rt)}
+
+    def notification_settings(self):
+        with self.wecom_lock:
+            return {"wecom_configured": bool(self.wecom_webhook)}
+
+    def configure_wecom(self, webhook):
+        if isinstance(webhook, str):
+            webhook = webhook.strip().replace(r"https\://", "https://", 1)
+        webhook = validate_webhook(webhook)
+        with self.wecom_lock:
+            self.store.write_wecom_webhook(webhook)
+            self.wecom_webhook = webhook
+        return self.notification_settings()
+
+    def test_wecom(self):
+        with self.wecom_lock:
+            webhook = self.wecom_webhook
+        if not webhook:
+            raise ValueError("请先配置企业微信 Webhook")
+        send_message(webhook, "模拟交易提醒\n企业微信消息推送已连通。")
+        return {"sent": True}
+
+    def set_task_notifications(self, identifier, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("推送开关必须是布尔值")
+        rt = self._get(identifier)
+        with rt.lock:
+            self._ensure_present(rt)
+            if enabled != rt.task.get("wecom_enabled", False):
+                task = {**rt.task, "wecom_enabled": enabled}
+                message = "已开启企业微信开仓信号推送" if enabled else "已关闭企业微信开仓信号推送"
+                self._save(rt, [self._event("wecom_settings", message)], task=task)
+                rt.task = task
+                rt.wecom_revision += 1
+            return {"id": identifier, "task": self.summary(rt)}
+
+    def _queue_wecom(self, rt, events):
+        if self.closed.is_set() or not rt.task.get("wecom_enabled") or rt.task["status"] != "running":
+            return
+        for event in events:
+            if event["type"] != "entry_signal" or event["data"].get("execution_context"):
+                continue
+            with self.wecom_lock:
+                if not self.wecom_webhook:
+                    return
+                try:
+                    self.wecom_queue.put_nowait((rt, rt.lifecycle, rt.wecom_revision, event))
+                except Full:
+                    LOGGER.warning("WeCom queue full for task %s", rt.task["id"])
+                    return
+                if self.wecom_thread is None:
+                    self.wecom_thread = threading.Thread(target=self._deliver_wecom, name="wecom-notifications", daemon=True)
+                    self.wecom_thread.start()
+
+    def _deliver_wecom(self):
+        while not self.closed.is_set():
+            try:
+                rt, lifecycle, revision, event = self.wecom_queue.get(timeout=.25)
+            except Empty:
+                continue
+            with rt.lock:
+                if (not self._is_current(rt, lifecycle) or rt.wecom_revision != revision or
+                        rt.task["status"] != "running" or not rt.task.get("wecom_enabled")):
+                    continue
+                task = rt.task
+                quote = (rt.engine.state["last_price"], rt.engine.state["last_quote_timestamp_ms"])
+                with self.wecom_lock:
+                    webhook = self.wecom_webhook
+            signal_time = event["data"]["signal_time_ms"]
+            event_data = {"signal_time_ms": signal_time}
+            if now_ms() >= signal_time + SIGNAL_TTL_MS:
+                result = self._event("wecom_expired", "开仓信号已过期，未发送", event_data)
+            else:
+                try:
+                    send_message(webhook, entry_message(task, event, *quote))
+                    result = self._event("wecom_sent", "企业微信已接收开仓信号", event_data)
+                except WeComError as exc:
+                    result = self._event("wecom_failed", str(exc), event_data)
+                except Exception:
+                    result = self._event("wecom_failed", "企业微信推送处理失败", event_data)
+            with rt.lock:
+                if not self.closed.is_set() and not rt.deleted:
+                    try:
+                        self.store.append_event(rt.task["id"], result)
+                    except sqlite3.Error:
+                        LOGGER.warning("Could not save WeCom delivery status for task %s", rt.task["id"])
 
     def copy_task(self, identifier, body):
         rt = self._get(identifier)
@@ -271,6 +368,8 @@ class Manager:
             self.store.save(task, rt.engine.snapshot(), events, rt.chart_dirty)
             rt.chart_dirty = []
             rt.last_save = time.monotonic()
+            if events:
+                self._queue_wecom(rt, events)
 
     def summary(self, rt):
         with rt.lock:
@@ -286,7 +385,8 @@ class Manager:
         return rt.task.get("stop_mode") in {"manual", "force"}
 
     def _task_view(self, rt):
-        return {**copy.deepcopy(rt.task), "can_restart": self._can_restart(rt)}
+        return {**copy.deepcopy(rt.task), "can_restart": self._can_restart(rt),
+                "wecom_enabled": rt.task.get("wecom_enabled", False)}
 
     def _is_current(self, rt, lifecycle):
         return not self.closed.is_set() and not rt.deleted and rt.lifecycle == lifecycle
@@ -704,7 +804,6 @@ class Manager:
                     events.append(self._event("auto_resumed", "历史账户已补齐，继续实时模拟"))
                 # SQLite snapshot, candles and all trade logs commit atomically.
                 # A failed save leaves the in-memory checkpoint untouched.
-                engine.config["name"] = task["name"]
                 self.store.save(task, engine.snapshot(), events, rt.chart_dirty + result["candles"])
                 rt.task, rt.engine = task, engine
                 rt.chart_dirty = []

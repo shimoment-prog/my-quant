@@ -8,6 +8,17 @@
   const renameError = document.getElementById('rename-task-error');
   const renameSave = document.getElementById('rename-task-save');
   const renameCancel = document.getElementById('rename-task-cancel');
+  const wecom = {
+    dialog: document.getElementById('wecom-dialog'),
+    form: document.getElementById('wecom-form'),
+    input: document.getElementById('wecom-webhook'),
+    status: document.getElementById('wecom-config-status'),
+    info: document.getElementById('wecom-info'),
+    error: document.getElementById('wecom-error'),
+    close: document.getElementById('wecom-close'),
+    test: document.getElementById('wecom-test'),
+    save: document.getElementById('wecom-save'),
+  };
   const STORAGE_KEY = 'paper-trading.selected-task';
   const KELTNER_DMI_STRATEGY = 'double_keltner_dmi_reversal';
   const emaStrategyDefaults = {prior_bars: 3, exit_model: 'rr15'};
@@ -30,6 +41,7 @@
     showOscillator: true, showPositions: true, wizard: null, editor: null,
     charts: null, shellTaskId: null, tabSignature: null, tabUi: new Map(), history: null, focusRequest: 0,
     lastListRefresh: 0, lastBootstrapRefresh: 0, taskListRevision: 0,
+    wecomConfigured: false, wecomRevision: 0, wecomOperation: null, wecomPending: new Set(),
   };
   try { state.taskId = localStorage.getItem(STORAGE_KEY); } catch (_) { /* Storage is optional. */ }
   const clone = value => JSON.parse(JSON.stringify(value));
@@ -121,12 +133,18 @@
 
   async function bootstrap(initial = false) {
     const listRevision = state.taskListRevision;
+    const wecomRevision = state.wecomRevision;
     try {
       const data = await api('/api/bootstrap');
       data.tasks = (data.tasks || []).filter(task => !state.deletedTaskIds.has(task.id));
       if (listRevision === state.taskListRevision) state.tasks = data.tasks;
       else data.tasks = state.tasks;
       state.bootstrap = data; state.lastBootstrapRefresh = Date.now();
+      if (wecomRevision === state.wecomRevision) {
+        state.wecomConfigured = data.notifications?.wecom_configured === true;
+        updateWecomDialog();
+        if (state.view === 'task' && state.detail) renderTab();
+      }
       statusLabel.textContent = data.market?.error ? '后台已连接 · 行情目录待恢复' : '后台已连接 · 公开行情';
       statusLabel.classList.toggle('is-error', Boolean(data.market?.error));
       statusLabel.title = data.market?.error || '模拟资金在本地记账，不连接交易账户。';
@@ -250,7 +268,10 @@
     const container = document.getElementById('tab-content'); container.setAttribute('aria-labelledby', `tab-${state.tab}`);
     const data = state.detail;
     const quote = data.position ? [data.metadata?.last_price, data.metadata?.last_quote_timestamp_ms, data.task.connection?.status, data.task.recovery_in_progress, data.task.manual_paused, state.taskError] : null;
-    const relevant = state.tab === 'trades' ? [data.trades, data.position, quote, state.tradeFilter, state.selectedTrade] : state.tab === 'config' ? [data.task.config, data.task.status, data.task.last_replay, data.task.replay_baseline_ms] : state.tab === 'logs' ? data.logs : [data.account, data.equity, data.position];
+    const configInputs = [data.task.config, data.task.status, data.task.last_replay, data.task.replay_baseline_ms,
+      data.task.wecom_enabled, state.wecomConfigured, state.wecomPending.has(data.task.id)];
+    const relevant = state.tab === 'trades' ? [data.trades, data.position, quote, state.tradeFilter, state.selectedTrade] :
+      state.tab === 'config' ? configInputs : state.tab === 'logs' ? data.logs : [data.account, data.equity, data.position];
     const signature = `${data.task.id}:${state.tab}:${JSON.stringify(relevant)}`;
     if (state.tabSignature === signature) return;
     saveTabUi(container);
@@ -350,9 +371,25 @@
     drawEquity();
   }
 
+  function wecomTaskPanel(task) {
+    const busy = state.wecomPending.has(task.id);
+    const status = state.wecomConfigured ? '机器人已配置。' : '请先配置机器人地址，启用的任务才会推送。';
+    return `<section class="panel gap" aria-labelledby="task-wecom-heading">
+      <div class="row">
+        <h3 id="task-wecom-heading">企微交易推送</h3>
+        <button class="button button-small" type="button" data-action="wecom-settings">机器人设置</button>
+      </div>
+      <label class="checkbox-label gap-small" aria-describedby="task-wecom-status">
+        <input type="checkbox" data-wecom-task ${task.wecom_enabled ? 'checked' : ''} ${busy ? 'disabled' : ''}>
+        推送本任务的模拟开仓信号
+      </label>
+      <p class="form-note" id="task-wecom-status" role="status">${busy ? '正在保存…' : status}</p>
+    </section>`;
+  }
+
   function renderConfig(container) {
     const task = state.detail.task, config = task.config || {}, strategy = config.strategy || {}, account = config.account || {};
-    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd>${strategy.kind === 'code' ? `<dt>交易规则</dt><dd>${esc(codeRuleSummary(strategy))}</dd>` : ''}<dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section><section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>休眠、断线、重启或手动恢复模拟后，按真实历史聚合成交与K线顺序补算交易、费用、持仓、余额和权益；完整校验后更新账户。暂停冻结计算位置，恢复仍会补算暂停期间的策略交易。</li><li>历史成交缺失时保持恢复中并重试，不用K线高低价猜测触价顺序。补算交易保留来源和补算时间；旧版已经跳过的缺口不静默覆盖。</li></ul>${task.last_replay ? `<p class="form-note">最近历史补算：${fullDate(task.last_replay.from_ms)} ～ ${fullDate(task.last_replay.through_ms)}，${number(task.last_replay.quotes, 0)} 笔聚合成交、${number(task.last_replay.bars, 0)} 根K线；完成于 ${fullDate(task.last_replay.completed_at_ms)}。</p>` : ''}${task.replay_baseline_ms ? `<p class="form-note">账户补算基线：${fullDate(task.replay_baseline_ms)}。旧版已跳过的缺口若需重建，应另建隔离回测，不叠加改写当前账户。</p>` : ''}${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
+    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd>${strategy.kind === 'code' ? `<dt>交易规则</dt><dd>${esc(codeRuleSummary(strategy))}</dd>` : ''}<dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section>${wecomTaskPanel(task)}<section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>休眠、断线、重启或手动恢复模拟后，按真实历史聚合成交与K线顺序补算交易、费用、持仓、余额和权益；完整校验后更新账户。暂停冻结计算位置，恢复仍会补算暂停期间的策略交易。</li><li>历史成交缺失时保持恢复中并重试，不用K线高低价猜测触价顺序。补算交易保留来源和补算时间；旧版已经跳过的缺口不静默覆盖。</li></ul>${task.last_replay ? `<p class="form-note">最近历史补算：${fullDate(task.last_replay.from_ms)} ～ ${fullDate(task.last_replay.through_ms)}，${number(task.last_replay.quotes, 0)} 笔聚合成交、${number(task.last_replay.bars, 0)} 根K线；完成于 ${fullDate(task.last_replay.completed_at_ms)}。</p>` : ''}${task.replay_baseline_ms ? `<p class="form-note">账户补算基线：${fullDate(task.replay_baseline_ms)}。旧版已跳过的缺口若需重建，应另建隔离回测，不叠加改写当前账户。</p>` : ''}${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
   }
 
   function renderLogs(container) {
@@ -987,6 +1024,104 @@
     renameInput.select();
   }
 
+  function updateWecomDialog() {
+    const busy = Boolean(state.wecomOperation);
+    wecom.status.textContent = state.wecomConfigured ? '机器人地址已保存。粘贴新地址可替换。' : '尚未配置机器人地址。';
+    wecom.close.disabled = busy;
+    wecom.input.disabled = busy;
+    wecom.save.disabled = busy;
+    wecom.test.disabled = busy || !state.wecomConfigured;
+    wecom.save.textContent = state.wecomOperation === 'save' ? '正在保存…' : '保存地址';
+    wecom.test.textContent = state.wecomOperation === 'test' ? '正在发送…' : '发送测试消息';
+  }
+
+  function openWecomSettings() {
+    if (wecom.dialog.open) return;
+    wecom.input.value = '';
+    wecom.error.hidden = wecom.info.hidden = true;
+    updateWecomDialog();
+    wecom.dialog.showModal();
+    wecom.input.focus();
+  }
+
+  async function submitWecom(operation) {
+    if (state.wecomOperation || (operation === 'test' && !state.wecomConfigured)) return;
+    const saving = operation === 'save';
+    const webhook = saving ? wecom.input.value.trim() : '';
+    if (saving && !webhook) {
+      wecom.error.textContent = '请输入企微群机器人的 Webhook 地址。';
+      wecom.error.hidden = false;
+      wecom.input.focus();
+      return;
+    }
+    state.wecomOperation = operation;
+    wecom.error.hidden = wecom.info.hidden = true;
+    updateWecomDialog();
+    try {
+      const result = await api(saving ? '/api/notifications/wecom' : '/api/notifications/wecom/test', {
+        method: 'POST', body: JSON.stringify(saving ? {webhook} : {}),
+      });
+      if (saving) {
+        if (result.wecom_configured !== true) throw new Error('Robot not configured');
+        state.wecomRevision++;
+        state.wecomConfigured = true;
+        wecom.input.value = '';
+        wecom.info.textContent = '机器人地址已保存。';
+        if (state.view === 'task' && state.detail) renderTab();
+      } else {
+        if (result.sent !== true) throw new Error('Test not sent');
+        wecom.info.textContent = '测试消息已发送。';
+      }
+      wecom.info.hidden = false;
+    } catch {
+      wecom.error.textContent = saving ? '保存失败，请检查机器人 Webhook 地址后重试。' :
+        '测试消息发送失败，请检查机器人地址和群机器人状态。';
+      wecom.error.hidden = false;
+    } finally {
+      state.wecomOperation = null;
+      updateWecomDialog();
+    }
+  }
+
+  async function setTaskWecom(enabled) {
+    if (state.view !== 'task' || !state.detail) return;
+    const id = state.detail.task.id;
+    if (state.wecomPending.has(id)) return;
+    state.wecomPending.add(id);
+    renderTab();
+    try {
+      const result = await api(`/api/tasks/${encodeURIComponent(id)}/notifications`, {
+        method: 'POST', body: JSON.stringify({enabled}),
+      });
+      if (result.id !== id || typeof result.task?.wecom_enabled !== 'boolean') throw new Error('推送开关保存失败。');
+      state.taskListRevision++;
+      state.tasks = state.tasks.map(task => task.id === id ? {...task, wecom_enabled: result.task.wecom_enabled} : task);
+      if (state.bootstrap) state.bootstrap.tasks = state.tasks;
+      if (state.detail?.task.id === id && state.view === 'task') {
+        state.taskRequest++;
+        state.taskBusy = false;
+        state.detail.task.wecom_enabled = result.task.wecom_enabled;
+      }
+      notify(result.task.wecom_enabled ? '已开启该任务的企微推送。' : '已关闭该任务的企微推送。');
+    } catch {
+      notify('企微推送开关保存失败，请重试。', true);
+    } finally {
+      state.wecomPending.delete(id);
+      if (state.view === 'task' && state.detail?.task.id === id) {
+        renderTab();
+        document.querySelector('[data-wecom-task]')?.focus();
+      }
+    }
+  }
+
+  wecom.form.addEventListener('submit', event => { event.preventDefault(); submitWecom('save'); });
+  wecom.test.addEventListener('click', () => submitWecom('test'));
+  wecom.close.addEventListener('click', () => wecom.dialog.close());
+  wecom.dialog.addEventListener('close', () => { wecom.input.value = ''; });
+  wecom.dialog.addEventListener('cancel', event => {
+    if (state.wecomOperation) event.preventDefault();
+  });
+
   async function saveTaskRename(event) {
     event.preventDefault();
     if (renameSave.disabled) return;
@@ -1120,6 +1255,7 @@
       case 'refresh': bootstrap(!state.bootstrap).then(ok => { if (ok && state.view === 'task' && state.taskId) loadTask(true); }); break;
       case 'new-task': if (state.bootstrap) beginWizard(); else notify('请先连接后台。', true); break;
       case 'rename-task': openTaskRename(); break;
+      case 'wecom-settings': openWecomSettings(); break;
       case 'retry-task': loadTask(true); break;
       case 'library': renderLibrary(); break;
       case 'new-strategy': beginEditor(); break;
@@ -1195,6 +1331,7 @@
       } else { condition[field] = field.startsWith('include_') ? element.checked : field === 'right' || field === 'upper' ? element.value === '' ? '' : Number(element.value) : element.value; updateRulePreview(); }
     }
     if (isChange && element.hasAttribute('data-trade-filter')) { state.tradeFilter = element.value; renderTab(); }
+    if (isChange && element.hasAttribute('data-wecom-task')) setTaskWecom(element.checked);
     if (isChange && element.dataset.toggle) {
       if (element.dataset.toggle === 'oscillator') state.showOscillator = element.checked;
       else state.showPositions = element.checked;

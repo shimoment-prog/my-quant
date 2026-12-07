@@ -13,6 +13,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 from app.paper_trading.backend.service import Manager, MANUAL_TEMPLATE, DEFAULT_ACCOUNT, KELTNER_STRATEGY
+from app.paper_trading.backend.engine import PaperEngine, _hash_config, validate_config
 from app.paper_trading.backend.storage import Store
 from app.paper_trading.backend.market import MarketDataError
 from app.paper_trading.server import handler_for
@@ -112,6 +113,51 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(renamed["task"]["interval"], "15m")
         self.assertEqual(renamed["task"]["name"], "旧草稿")
         self.assertEqual(self.manager.update(legacy["id"], {**body, "interval": "1h"})["task"]["interval"], "1h")
+
+    def test_wecom_live_signal_is_sent_only_for_the_enabled_task(self):
+        enabled, disabled = self.create(), self.create()
+        self.ready(enabled)
+        self.ready(disabled)
+        webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=00000000-0000-0000-0000-000000000001"
+        self.assertEqual(self.manager.configure_wecom(webhook), {"wecom_configured": True})
+        self.assertEqual(self.store.wecom_webhook_path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(self.manager.set_task_notifications(enabled, True)["task"]["wecom_enabled"])
+        self.assertFalse(self.manager.detail(disabled)["task"]["wecom_enabled"])
+        self.assertNotIn(webhook, json.dumps(self.manager.list_tasks()))
+        finished = threading.Event()
+        calls = []
+
+        def send(url, message):
+            calls.append((url, message))
+            finished.set()
+
+        with patch("app.paper_trading.backend.service.send_message", side_effect=send):
+            signal_bar = {**bar(200), "received_ms": 201 * STEP, "event_time_ms": 201 * STEP}
+            self.event("bar", signal_bar)
+            self.assertTrue(finished.wait(1))
+            self.event("bar", signal_bar)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], webhook)
+            self.assertIn("模拟开仓信号", calls[0][1])
+            self.assertIn("ETHUSDT", calls[0][1])
+            self.assertIn("保证金 50 USDT · 2 倍杠杆", calls[0][1])
+            self.assertIsNotNone(self.manager.detail(disabled)["pending_order"])
+
+    def test_wecom_backfill_does_not_notify(self):
+        identifier = self.create()
+        self.ready(identifier)
+        self.manager.configure_wecom(
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=00000000-0000-0000-0000-000000000001")
+        self.manager.set_task_notifications(identifier, True)
+        self.client.bars.append(bar(200))
+        self.client.clock = 201 * STEP + 1
+        with patch("app.paper_trading.backend.service.send_message") as send:
+            self.manager._reconcile(self.manager._get(identifier))
+            replay_signal = next(event for event in self.store.logs(identifier) if event["type"] == "entry_signal")
+            self.assertEqual(replay_signal["data"]["execution_context"]["mode"], "historical_replay")
+            self.assertTrue(self.manager.wecom_queue.empty())
+            self.assertIsNone(self.manager.wecom_thread)
+            send.assert_not_called()
 
     def ready(self, identifier):
         deadline = time.monotonic() + 2
@@ -982,8 +1028,41 @@ class ServiceTests(unittest.TestCase):
         detail = self.manager.detail(identifier)
         self.assertEqual(detail["account"]["closed_count"], 1)
         self.assertEqual(detail["task"]["name"], "补算中改名")
-        self.assertEqual(rt.engine.config["name"], "补算中改名")
+        self.assertNotIn("name", rt.engine.config)
         self.assertEqual(self.store.load_tasks()[0][0]["name"], "补算中改名")
+
+    def test_legacy_snapshot_recovers_after_task_was_renamed(self):
+        identifier = self.create()
+        self.open_position(identifier)
+        self.manager.shutdown()
+        task, snapshot = self.store.load_tasks()[0]
+        previous_name = task["name"]
+        old_hash = _hash_config(validate_config(task["config"]))
+        legacy = {**snapshot, "schema_version": 1, "config_hash": old_hash}
+        task.update(name="新名称", status="error", pause_reason="error")
+        task["config"]["name"] = task["name"]
+        self.store.save(task, legacy, [
+            self.manager._event("task_renamed", "任务名称已更新", {"previous_name": previous_name, "name": task["name"]})
+        ])
+
+        restarted = Manager(self.store, self.client, Feed, online=False, event_workers=False)
+        try:
+            rt = restarted._get(identifier)
+            self.assertEqual(rt.engine.snapshot(), snapshot)
+            self.assertEqual(restarted.detail(identifier)["task"]["name"], "新名称")
+            self.assertEqual(self.store.load_tasks()[0][1], snapshot)
+            for config in ({**task["config"], "id": "another-task"},
+                           {**task["config"], "account": {**task["config"]["account"], "leverage": 3}}):
+                with self.assertRaisesRegex(ValueError, "配置快照不匹配"):
+                    PaperEngine(config, legacy, legacy_task_names=(previous_name,))
+            restarted.action(identifier, "start")
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and restarted.detail(identifier)["task"]["status"] != "running":
+                time.sleep(.005)
+            self.assertEqual(restarted.detail(identifier)["task"]["status"], "running")
+            self.assertIsNotNone(restarted.detail(identifier)["position"])
+        finally:
+            restarted.shutdown()
 
     def test_http_force_stop_and_restart_keep_same_task(self):
         identifier = self.create()

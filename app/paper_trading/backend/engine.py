@@ -34,6 +34,7 @@ OPS = {"gt", "gte", "lt", "lte", "cross_up", "cross_down", "between",
        "bullish", "bearish", "wick_above", "wick_below"}
 MAX_HISTORY = 1500
 WARMUP_BARS = 200
+STATE_SCHEMA_VERSION = 2
 
 
 def _number(value, label, minimum=None, maximum=None, integer=False):
@@ -280,8 +281,10 @@ def _calculate_indicators(specs, confirmed_state, candle):
 class PaperEngine:
     """One task = one isolated JSON-serializable state machine and account."""
 
-    def __init__(self, config, state=None):
+    def __init__(self, config, state=None, *, legacy_task_names=()):
         self.config = validate_config(config)
+        task_name = self.config.pop("name")
+        config_hash = _hash_config(self.config)
         self.step_ms = INTERVAL_MS[self.config["interval"]]
         self.is_keltner = (self.config["strategy"]["kind"] == "code" and
                            self.config["strategy"]["id"] == KELTNER_STRATEGY_ID)
@@ -295,7 +298,13 @@ class PaperEngine:
             self.indicators = self.config["strategy"]["definition"]["indicators"]
         if state is not None:
             state = copy.deepcopy(_object(state, "运行状态"))
-            if state.get("schema_version") != 1 or state.get("config_hash") != _hash_config(self.config):
+            if state.get("schema_version") == 1:
+                # Version 1 included the task label. Match a known label while
+                # keeping task ID and all execution settings in the comparison.
+                if any(state.get("config_hash") == _hash_config({**self.config, "name": name})
+                       for name in (task_name, *legacy_task_names)):
+                    state.update(schema_version=STATE_SCHEMA_VERSION, config_hash=config_hash)
+            if state.get("schema_version") != STATE_SCHEMA_VERSION or state.get("config_hash") != config_hash:
                 raise ValueError("运行状态版本或配置快照不匹配")
             try:
                 json.dumps(state, allow_nan=False)
@@ -303,7 +312,7 @@ class PaperEngine:
                 raise ValueError("运行状态不能序列化") from exc
             self.state = state
         else:
-            self.state = {"schema_version": 1, "config_hash": _hash_config(self.config),
+            self.state = {"schema_version": STATE_SCHEMA_VERSION, "config_hash": config_hash,
                           "initialized": False, "filters": None, "indicator_state": {},
                           "bars": [], "bar_count": 0, "last_bar_open_ms": None,
                           "last_bar_close_ms": None, "last_quote_timestamp_ms": None,

@@ -13,7 +13,7 @@
   <div class="app-shell">
     <header class="app-header">
       <a class="brand" href="/" aria-label="模拟交易首页"><span class="brand-mark">P</span><span>模拟交易<small>策略验证工作台</small></span></a>
-      <div class="header-actions"><span id="server-state" class="connection-label">正在连接后台…</span><button class="button icon-button" type="button" data-action="theme" aria-label="切换明暗主题" title="切换明暗主题">◐</button><button class="button" type="button" data-action="refresh">刷新</button></div>
+      <div class="header-actions"><span id="server-state" class="connection-label">正在连接后台…</span><button class="button" type="button" data-action="wecom-settings">企微机器人</button><button class="button icon-button" type="button" data-action="theme" aria-label="切换明暗主题" title="切换明暗主题">◐</button><button class="button" type="button" data-action="refresh">刷新</button></div>
     </header>
     <div class="workspace">
       <aside class="sidebar" aria-label="任务与策略导航">
@@ -34,6 +34,23 @@
       <div class="actions gap">
         <button id="rename-task-cancel" class="button" type="button">取消</button>
         <button id="rename-task-save" class="button button-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="wecom-dialog" class="rename-task-dialog" aria-labelledby="wecom-heading">
+    <form id="wecom-form" autocomplete="off">
+      <h2 id="wecom-heading">企微机器人</h2>
+      <p id="wecom-config-status" class="form-note" role="status"></p>
+      <label class="field gap-small">
+        <span>群机器人 Webhook 地址</span>
+        <input id="wecom-webhook" type="password" placeholder="粘贴机器人 Webhook 地址" required autocomplete="off" spellcheck="false">
+      </label>
+      <p id="wecom-error" class="form-error" role="alert" hidden></p>
+      <p id="wecom-info" class="form-note" role="status" hidden></p>
+      <div class="actions gap">
+        <button id="wecom-close" class="button" type="button">关闭</button>
+        <button id="wecom-test" class="button" type="button">发送测试消息</button>
+        <button id="wecom-save" class="button button-primary" type="submit">保存地址</button>
       </div>
     </form>
   </dialog>

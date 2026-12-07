@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import tempfile
 import threading
 from pathlib import Path
 
@@ -15,6 +17,7 @@ class Store:
     def __init__(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.wecom_webhook_path = path.with_name("wecom-webhook")
         self.lock = threading.RLock()
         self.db = sqlite3.connect(str(path), check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
@@ -54,12 +57,37 @@ class Store:
             self.db.execute("INSERT INTO tasks VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
                             "document=excluded.document,state=excluded.state",
                             (task["id"], dumps(task), dumps(state)))
-            self.db.executemany("INSERT INTO logs(task_id,time_ms,type,message,data) VALUES(?,?,?,?,?)",
-                                [(task["id"], int(e.get("time_ms", 0)), e.get("type", "info"),
-                                  str(e.get("message", "")), dumps(e.get("data", {}))) for e in events])
+            self._insert_events(task["id"], events)
             self.db.executemany("INSERT INTO candles VALUES(?,?,?) ON CONFLICT(task_id,open_time_ms) "
                                 "DO UPDATE SET document=excluded.document",
                                 [(task["id"], b["open_time_ms"], dumps(b)) for b in candles])
+
+    def _insert_events(self, identifier, events):
+        self.db.executemany("INSERT INTO logs(task_id,time_ms,type,message,data) VALUES(?,?,?,?,?)",
+                            [(identifier, int(e.get("time_ms", 0)), e.get("type", "info"),
+                              str(e.get("message", "")), dumps(e.get("data", {})))
+                             for e in events])
+
+    def append_event(self, identifier, event):
+        with self.lock, self.db:
+            self._insert_events(identifier, (event,))
+
+    def read_wecom_webhook(self):
+        try:
+            return self.wecom_webhook_path.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            return None
+
+    def write_wecom_webhook(self, value):
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.wecom_webhook_path.parent,
+                                         prefix=".wecom-", delete=False) as tmp:
+            staged = Path(tmp.name)
+            try:
+                tmp.write(value + "\n")
+                tmp.flush()
+                os.replace(staged, self.wecom_webhook_path)
+            finally:
+                staged.unlink(missing_ok=True)
 
     def candles(self, identifier, before=None, around=None, limit=500):
         limit = min(1500, max(2, int(limit)))
@@ -84,6 +112,19 @@ class Store:
             rows = self.db.execute("SELECT id,time_ms,type,message,data FROM logs WHERE task_id=? "
                                    "ORDER BY id DESC LIMIT ?", (identifier, min(1000, limit))).fetchall()
         return [dict(id=r[0], time_ms=r[1], type=r[2], message=r[3], data=json.loads(r[4])) for r in rows]
+
+    def task_name_history(self, identifier):
+        with self.lock:
+            rows = self.db.execute("SELECT data FROM logs WHERE task_id=? AND type='task_renamed' "
+                                   "ORDER BY id DESC", (identifier,)).fetchall()
+        names = {}
+        for (raw,) in rows:
+            event = json.loads(raw)
+            for key in ("previous_name", "name"):
+                name = event.get(key)
+                if isinstance(name, str):
+                    names[name] = None
+        return tuple(names)
 
     def manual_pause_intent(self, identifier):
         """Infer legacy user intent from the full log, never a truncated page."""
