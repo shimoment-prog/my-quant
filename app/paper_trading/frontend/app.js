@@ -93,7 +93,9 @@
   const pnlClass = value => finite(value) ? Number(value) > 0 ? 'positive' : Number(value) < 0 ? 'negative' : '' : '';
   const msDate = value => finite(value) && Number(value) > 0 ? new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'}).format(new Date(Number(value))) : '—';
   const fullDate = value => finite(value) && Number(value) > 0 ? new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'}).format(new Date(Number(value))) : '—';
-  const statusBadge = status => `<span class="status ${esc(status)}"><i class="status-dot"></i>${esc(statusNames[status] || status || '未知')}</span>`;
+  const statusBadge = (status, label = statusNames[status] || status || '未知') =>
+    `<span class="status ${esc(status)}"><i class="status-dot" aria-hidden="true"></i>${esc(label)}</span>`;
+  const liveStatusBadge = status => statusBadge(status, liveStatusNames[status] || status || '待核对');
   const displayStatus = task => {
     if ((task.end_requested || task.pause_reason === 'ending') && task.status !== 'stopped') return 'ending';
     if (task.status === 'paused') {
@@ -181,7 +183,7 @@
     return `<button class="task-item" type="button" data-action="live-select" data-live-id="${esc(task.id)}"
       data-sidebar-key="${state.liveEnvironment}-${esc(task.id)}" aria-pressed="${task.id === state.live.taskId}">
       <strong>${esc(task.name)}</strong><span class="task-meta">${esc(task.symbol)} · ${esc(task.interval)}</span>
-      <span class="task-state">${esc(liveStatusNames[task.status] || task.status || '待核对')}</span>
+      <span class="task-state">${liveStatusBadge(task.status)}</span>
     </button>`;
   }
 
@@ -857,7 +859,10 @@
     const strategy = task.strategy || taskStrategy(source);
     liveSetMarkup(document.getElementById('live-task-summary'), `
       <div class="row">
-        <div><h2>${esc(task.name)}</h2><p class="subtitle">${esc(task.symbol)} · ${esc(task.interval)} · ${esc(liveStatusNames[task.status] || task.status || '待核对')}</p></div>
+        <div>
+          <div class="actions"><h2>${esc(task.name)}</h2>${liveStatusBadge(task.status)}</div>
+          <p class="subtitle">${esc(task.symbol)} · ${esc(task.interval)}</p>
+        </div>
         <div class="actions">
           ${source ? liveButton('source', '查看模拟来源', {id: source.id}) : ''}
           ${Array.isArray(live.overview.folders) ? liveButton('move-folder', '移动到文件夹', {id: task.id}) : ''}
