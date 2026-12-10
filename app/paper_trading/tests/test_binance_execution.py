@@ -1,0 +1,161 @@
+"""Offline checks for signed Binance Futures order and reconciliation requests."""
+
+import hashlib
+import hmac
+import io
+import json
+import unittest
+from urllib.error import HTTPError, URLError
+from urllib.parse import parse_qs, urlsplit
+
+from app.paper_trading.backend.binance_execution import BinanceExecution, ExchangeError
+
+
+def response(value, status=200):
+    payload = io.BytesIO(json.dumps(value).encode())
+    payload.status = status
+    return payload
+
+
+class OfflineExchange:
+    def __init__(self, *responses):
+        self.responses = iter(responses)
+        self.requests = []
+
+    def open(self, request, *, timeout):
+        self.requests.append(request)
+        result = next(self.responses)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def read_params(request):
+    query = request.data.decode() if request.data else urlsplit(request.full_url).query
+    return {name: values[0] for name, values in parse_qs(query).items()}
+
+
+def rejection(status, code):
+    return HTTPError("https://test.example/?signature=SENSITIVE_SIGNATURE", status,
+                     "SENSITIVE_HTTP_REASON", {}, response({"code": code, "msg": "SENSITIVE_BODY"}))
+
+
+class BinanceExecutionTests(unittest.TestCase):
+    def test_ioc_is_signed_and_keep_prices_in_decimal_notation(self):
+        exchange = OfflineExchange(response({"status": "EXPIRED", "executedQty": "0.0004"}))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        order = client.ioc("ETHUSDT", "BUY", "1e-3", "1234.50", "task:entry/1")
+        self.assertEqual(order, {"status": "EXPIRED", "executedQty": "0.0004"})
+        request, = exchange.requests
+        self.assertEqual(request.full_url, "https://demo-fapi.binance.com/fapi/v1/order")
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("X-mbx-apikey"), "test-key")
+        query, signature = request.data.rsplit(b"&signature=", 1)
+        self.assertEqual(signature, hmac.new(b"test-secret", query, hashlib.sha256).hexdigest().encode())
+        params = read_params(request)
+        self.assertEqual(params["timeInForce"], "IOC")
+        self.assertEqual(params["quantity"], "0.001")
+        self.assertEqual(params["price"], "1234.50")
+        self.assertEqual(params["newClientOrderId"], "task:entry/1")
+        self.assertEqual(params["newOrderRespType"], "RESULT")
+
+    def test_algo_endpoints_and_two_reduce_semantics(self):
+        exchange = OfflineExchange(response({"algoId": 1}), response({"algoId": 2}),
+                                   response({"symbol": "ETHUSDT", "algoId": 1}),
+                                   response({"code": 200}))
+        client = BinanceExecution("test-key", "test-secret", "production", opener=exchange)
+        client.protect("ETHUSDT", "SELL", None, "1000", "STOP_MARKET", "task:stop")
+        client.protect("ETHUSDT", "SELL", "0.003", "1500", "TAKE_PROFIT_MARKET", "task:target")
+        self.assertEqual(client.query_algo("ETHUSDT", "task:stop")["algoId"], 1)
+        client.cancel_algo("ETHUSDT", "task:stop")
+        close, quantity, lookup, cancel = exchange.requests
+        for request in exchange.requests:
+            self.assertEqual(urlsplit(request.full_url).netloc, "fapi.binance.com")
+            self.assertEqual(urlsplit(request.full_url).path, "/fapi/v1/algoOrder")
+        close_params = read_params(close)
+        self.assertEqual(close_params["algoType"], "CONDITIONAL")
+        self.assertEqual(close_params["closePosition"], "true")
+        self.assertEqual(close_params["workingType"], "MARK_PRICE")
+        self.assertEqual(close_params["triggerPrice"], "1000")
+        self.assertNotIn("quantity", close_params)
+        self.assertNotIn("reduceOnly", close_params)
+        quantity_params = read_params(quantity)
+        self.assertEqual(quantity_params["reduceOnly"], "true")
+        self.assertEqual(quantity_params["quantity"], "0.003")
+        self.assertNotIn("closePosition", quantity_params)
+        for request, method in [(lookup, "GET"), (cancel, "DELETE")]:
+            self.assertEqual(request.get_method(), method)
+            self.assertEqual(read_params(request)["clientAlgoId"], "task:stop")
+            self.assertNotIn("symbol", read_params(request))
+
+    def test_write_failures_do_not_retry_and_messages_omit_upstream_secrets(self):
+        scenarios = [
+            (URLError("SENSITIVE_URL"), None, True),
+            (rejection(503, -1007), -1007, True),
+            (rejection(408, -1021), -1021, True),
+            (rejection(400, -2019), -2019, False),
+            (response([]), None, True),
+        ]
+        for result, code, uncertain in scenarios:
+            with self.subTest(code=code, uncertain=uncertain):
+                exchange = OfflineExchange(result)
+                client = BinanceExecution("test-key", "test-secret", opener=exchange)
+                with self.assertRaises(ExchangeError) as raised:
+                    client.reduce_market("ETHUSDT", "SELL", "0.001", "task:exit")
+                self.assertEqual(len(exchange.requests), 1)
+                self.assertEqual(raised.exception.code, code)
+                self.assertEqual(raised.exception.uncertain, uncertain)
+                self.assertNotIn("SENSITIVE", str(raised.exception))
+                self.assertNotIn("test-secret", str(raised.exception))
+
+    def test_query_not_found_and_empty_one_way_position(self):
+        exchange = OfflineExchange(rejection(400, -2013), rejection(400, -2013),
+                                   response([]), response({"dualSidePosition": False}),
+                                   response([{"symbol": "ETHUSDT", "positionSide": "LONG",
+                                              "positionAmt": "1", "liquidationPrice": "2"}]))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        self.assertIsNone(client.query_order("ETHUSDT", "task:entry"))
+        self.assertIsNone(client.query_algo("ETHUSDT", "task:stop"))
+        self.assertEqual(client.position("ETHUSDT")["positionAmt"], "0")
+        self.assertFalse(client.position_mode())
+        with self.assertRaises(ExchangeError):
+            client.position("ETHUSDT")
+
+    def test_mark_history_requires_contiguous_minutes_and_uses_demo_origin(self):
+        bars = [
+            [0, "100", "105", "99", "102", "0", 59_999],
+            [60_000, "102", "108", "101", "104", "0", 119_999],
+        ]
+        exchange = OfflineExchange(response({"serverTime": 200_000}), response(bars),
+                                   response({"serverTime": 200_000}), response([bars[1], bars[1]]))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        self.assertEqual(client.mark_history("ETHUSDT", 500, 70_000), bars)
+        request = exchange.requests[1]
+        self.assertIn("demo-fapi.binance.com/fapi/v1/markPriceKlines", request.full_url)
+        self.assertEqual(read_params(request)["limit"], "2")
+        self.assertNotIn("signature", request.full_url)
+        self.assertIsNone(request.get_header("X-mbx-apikey"))
+        with self.assertRaises(ExchangeError):
+            client.mark_history("ETHUSDT", 500, 70_000)
+
+    def test_klines_ignore_open_bar(self):
+        exchange = OfflineExchange(response({"serverTime": 60_001}), response([
+            [0, "100", "105", "99", "102", "0", 59_999],
+            [60_000, "102", "108", "101", "104", "0", 119_999],
+        ]))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        candles = client.klines("ETHUSDT", "1m")
+        self.assertEqual([candle["open_time_ms"] for candle in candles], [0])
+
+    def test_history_requeries_saturated_windows_without_dropping_boundary_fills(self):
+        exchange = OfflineExchange(response([{}] * 1000),
+                                   response([{"time": 10, "id": 123}, {"time": 10, "id": 124}]),
+                                   response([{"time": 11, "id": 125}]))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        self.assertEqual([row["id"] for row in client.trades("ETHUSDT", 10, 11)], [123, 124, 125])
+        self.assertEqual([(read_params(req)["startTime"], read_params(req)["endTime"])
+                          for req in exchange.requests], [("10", "11"), ("10", "10"), ("11", "11")])
+
+
+if __name__ == "__main__":
+    unittest.main()

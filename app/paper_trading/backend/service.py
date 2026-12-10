@@ -311,6 +311,7 @@ class Manager:
                     continue
                 task = rt.task
                 quote = (rt.engine.state["last_price"], rt.engine.state["last_quote_timestamp_ms"])
+                tick_size = (rt.engine.state["filters"] or {}).get("tick_size")
                 with self.wecom_lock:
                     webhook = self.wecom_webhook
             signal_time = event["data"]["signal_time_ms"]
@@ -319,7 +320,7 @@ class Manager:
                 result = self._event("wecom_expired", "开仓信号已过期，未发送", event_data)
             else:
                 try:
-                    send_message(webhook, entry_message(task, event, *quote))
+                    send_message(webhook, entry_message(task, event, *quote, tick_size=tick_size))
                     result = self._event("wecom_sent", "企业微信已接收开仓信号", event_data)
                 except WeComError as exc:
                     result = self._event("wecom_failed", str(exc), event_data)
@@ -408,6 +409,34 @@ class Manager:
             except KeyError:
                 continue
         return results
+
+    def task_sidebar(self):
+        tasks = self.list_tasks()
+        folders, memberships = self.store.task_folders()
+        return {"tasks": [{**task, "folder_id": memberships.get(task["id"])} for task in tasks],
+                "folders": folders}
+
+    def save_task_folder(self, name, identifier=None):
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40:
+            raise ValueError("文件夹名称需要 1 至 40 个字符")
+        name = name.strip()
+        if any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in name):
+            raise ValueError("文件夹名称不能包含控制字符")
+        create = identifier is None
+        return {"folder": self.store.save_task_folder(uuid.uuid4().hex if create else identifier, name, create=create)}
+
+    def delete_task_folder(self, identifier):
+        self.store.delete_task_folder(identifier)
+        return {"deleted": True}
+
+    def move_task_to_folder(self, identifier, folder_id):
+        if folder_id is not None and (not isinstance(folder_id, str) or not folder_id):
+            raise ValueError("文件夹 ID 无效")
+        rt = self._get(identifier)
+        with rt.lock:
+            self._ensure_present(rt)
+            self.store.move_task_to_folder(identifier, folder_id)
+        return {"id": identifier, "folder_id": folder_id}
 
     def detail(self, identifier):
         rt = self._get(identifier)

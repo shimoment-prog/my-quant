@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "7a30edbe-1e8c-4c86-a0a7-9684e05e96b9",
+  "status": "current",
+  "command": "deliver",
+  "type": "explainer",
+  "input": "/Users/richao11/myproject/my-quant/strategy/keltner_breakout_trend/1h/eth-5y-20211204-20261204/comparison.archify.md",
+  "output": "/Users/richao11/myproject/my-quant/strategy/keltner_breakout_trend/1h/eth-5y-20211204-20261204/comparison.html",
+  "specification": {
+    "sha256": "9ca6e204b6adca8053ed12e32214b57562ce03eea8c502dc90d44e215080d3b2",
+    "bytes": 2756
+  },
+  "artifact": {
+    "sha256": "f362003bb60d75f68bdceadabc2af1ee68924d42a44b889717ae2a9c5724e515",
+    "bytes": 143458
+  },
+  "explainer": {
+    "preparedSha256": "daf5e5bf99440599f0673827b9a95441d627a8350721d6026688357377c3faba",
+    "dependencies": [
+      {
+        "kind": "data",
+        "id": "chart-66c0749c6d90",
+        "path": "/Users/richao11/myproject/my-quant/strategy/keltner_breakout_trend/1h/eth-5y-20211204-20261204/comparison.csv",
+        "sha256": "c798219ac2d52ace091d2fdc951479c36e88138851f4bc75de5f5d368a83abaf",
+        "bytes": 772
+      }
+    ]
+  }
+}

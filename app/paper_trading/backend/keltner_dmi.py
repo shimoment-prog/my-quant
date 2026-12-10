@@ -15,6 +15,55 @@ INDICATORS = (
     ("dmi_minus", "DMI", "rsi", "#f28d8d"),
     ("adx", "ADX", "rsi", "#c2a2ff"),
 )
+STRATEGY_ID = "double_keltner_dmi_reversal"
+
+
+def evaluate_setup(setup, bar, params):
+    """Return the next setup, signal direction, and audit of a confirmed bar."""
+    current = bar["indicators"]
+    if (any(current.get(key) is None for key in ("kc_outer_lower", "kc_outer_upper", "dmi_plus", "dmi_minus"))
+            or (params["adx_enabled"] and current.get("adx") is None)):
+        return setup, 0, None
+
+    close = bar["close"]
+    lower, upper = current["kc_outer_lower"], current["kc_outer_upper"]
+    breach = 1 if close < lower else -1 if close > upper else 0
+    if breach and (setup is None or setup["side"] != breach):
+        setup = {
+            "side": breach, "trigger_bar_open_ms": bar["open_time_ms"],
+            "trigger_close": close, "outer_boundary": lower if breach == 1 else upper,
+            "extreme": bar["low"] if breach == 1 else bar["high"],
+            "extreme_bar_open_ms": bar["open_time_ms"],
+        }
+        return setup, 0, None
+    if setup is None:
+        return None, 0, None
+
+    side = setup["side"]
+    extreme = bar["low"] if side == 1 else bar["high"]
+    if side * (extreme - setup["extreme"]) < 0:
+        setup = dict(setup, extreme=extreme, extreme_bar_open_ms=bar["open_time_ms"])
+    inner = current["kc_inner_lower" if side == 1 else "kc_inner_upper"]
+    if side * (close - bar["open"]) <= 0 or side * (close - inner) <= 0:
+        return setup, 0, None
+
+    di_gap = side * (Decimal(str(current["dmi_plus"])) - Decimal(str(current["dmi_minus"])))
+    di_pass = di_gap >= -Decimal(str(params["max_adverse_di_points"]))
+    adx_pass = not params["adx_enabled"] or current["adx"] < params["adx_max"]
+    checks = [
+        {"label": "收盘越过反转侧蓝轨", "pass": True},
+        {"label": "关键 K 方向一致并收回橙轨", "pass": True},
+        {"label": "DI 差达到入场门槛", "value": float(di_gap),
+         "minimum": -params["max_adverse_di_points"], "pass": di_pass},
+    ]
+    if params["adx_enabled"]:
+        checks.append({"label": "ADX 低于入场上限", "value": current["adx"],
+                       "exclusive_maximum": params["adx_max"], "pass": adx_pass})
+    audit = {"strategy_id": STRATEGY_ID, "trigger": dict(setup),
+             "key": {key: bar[key] for key in ("open_time_ms", "close_time_ms", "open", "high", "low", "close")},
+             "indicators": dict(current), "signal_time_ms": bar["close_time_ms"] + 1,
+             "di_gap": float(di_gap), "adx": current["adx"], "checks": checks}
+    return None, side if di_pass and adx_pass else 0, audit
 
 
 def chart_specs(params):

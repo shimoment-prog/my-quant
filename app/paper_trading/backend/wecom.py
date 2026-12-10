@@ -56,40 +56,54 @@ def send_message(webhook: str, text: str) -> None:
         raise WeComError(f"企业微信拒绝消息，错误码 {code}")
 
 
-def _price(value):
-    return format(Decimal(str(value)).normalize(), "f")
+def _price(value, minimum_places=0):
+    decimal = Decimal(str(value)).normalize()
+    places = max(minimum_places, -decimal.as_tuple().exponent)
+    return format(decimal, f".{places}f")
 
 
 def _format_beijing(stamp):
-    return datetime.fromtimestamp(stamp / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.fromtimestamp(stamp / 1000, BEIJING).strftime("%H:%M:%S")
 
 
-def entry_message(task, event, latest_price=None, latest_quote_ms=None):
+def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_size=None):
     signal = event["data"]
     stamp = signal["signal_time_ms"]
-    side = "做多" if signal["side"] in (1, "long") else "做空"
+    side = "🟢 做多" if signal["side"] in (1, "long") else "🔴 做空"
     account = task["config"]["account"]
-    sizing = "保证金" if account["sizing"] == "margin" else "名义仓位"
+    sizing = "开仓保证金" if account["sizing"] == "margin" else "开仓名义金额"
     name = " ".join(task["name"].splitlines())
-    lines = [
-        "模拟开仓信号",
-        f"任务 {name}",
-        f"{task['symbol']} · {task['interval']} · {side}",
-        f"参考价 {_price(signal['entry_reference'])}",
-        f"初始止损 {_price(signal['initial_stop'])}",
-    ]
-    if signal.get("target") is not None:
-        lines.append(f"止盈 {_price(signal['target'])}")
-    elif signal.get("activation_level") is not None:
-        lines.append(f"追踪启动价 {_price(signal['activation_level'])}")
-    lines.extend((
-        f"{sizing} {_price(account['order_amount'])} USDT · {account['leverage']} 倍杠杆",
-        f"信号时间 {_format_beijing(stamp)} 北京时间",
-        f"信号有效 60 秒，至 {_format_beijing(stamp + SIGNAL_TTL_MS)}",
-    ))
+    interval = task["interval"]
+    period = interval[:-1] + {"m": "分钟", "h": "小时", "d": "天"}[interval[-1]]
+    price_places = -Decimal(str(tick_size)).normalize().as_tuple().exponent if tick_size else 0
+    current_price = "暂不可用"
     if (isinstance(latest_quote_ms, (int, float)) and abs(latest_quote_ms - stamp) <= SIGNAL_TTL_MS
             and isinstance(latest_price, (int, float)) and math.isfinite(latest_price) and latest_price > 0):
-        lines.append(f"最新价 {_price(latest_price)}（{_format_beijing(latest_quote_ms)}）")
+        current_price = _price(latest_price, price_places)
+    lines = [
+        "😊模拟交易开仓提醒",
+        "",
+        f"任务：{name}",
+        f"方向：{side}",
+        f"品种：{task['symbol']}",
+        f"周期：{period}",
+        "",
+        f"进场参考价：{_price(signal['entry_reference'], price_places)}",
+        f"当前价格：{current_price}",
+        f"止损价格：{_price(signal['initial_stop'], price_places)}",
+    ]
+    if signal.get("target") is not None:
+        lines.append(f"止盈价格：{_price(signal['target'], price_places)}")
+    elif signal.get("activation_level") is not None:
+        lines.append(f"追踪启动价：{_price(signal['activation_level'], price_places)}")
+    lines.extend((
+        "",
+        f"{sizing}：{_price(account['order_amount'])} USDT",
+        f"杠杆：{_price(account['leverage'])}倍",
+        "",
+        f"信号确认：{_format_beijing(stamp)}",
+        f"有效至：{_format_beijing(stamp + SIGNAL_TTL_MS)}",
+    ))
     text = "\n".join(lines)
     if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         raise WeComError("模拟开仓信号超过企业微信的消息长度限制")

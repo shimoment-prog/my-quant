@@ -8,6 +8,13 @@
   const renameError = document.getElementById('rename-task-error');
   const renameSave = document.getElementById('rename-task-save');
   const renameCancel = document.getElementById('rename-task-cancel');
+  const folderDialog = document.getElementById('task-folder-dialog');
+  const folderName = document.getElementById('task-folder-name');
+  const folderTarget = document.getElementById('task-folder-target');
+  const folderError = document.getElementById('task-folder-error');
+  const folderDelete = document.getElementById('task-folder-delete');
+  const folderCancel = document.getElementById('task-folder-cancel');
+  const folderSave = document.getElementById('task-folder-save');
   const wecom = {
     dialog: document.getElementById('wecom-dialog'),
     form: document.getElementById('wecom-form'),
@@ -20,7 +27,33 @@
     save: document.getElementById('wecom-save'),
   };
   const STORAGE_KEY = 'paper-trading.selected-task';
+  const COLLAPSED_FOLDERS_KEY = 'paper-trading.collapsed-folders';
   const KELTNER_DMI_STRATEGY = 'double_keltner_dmi_reversal';
+  const liveDialog = document.getElementById('live-config-dialog');
+  const liveForm = document.getElementById('live-config-form');
+  const liveConfigEnvironment = document.getElementById('live-config-environment');
+  const liveEnvironments = {demo: '合约测试环境', production: '正式子账户'};
+  const liveSessions = Object.fromEntries(Object.keys(liveEnvironments).map(environment => [environment, {
+    overview: null, detail: null, taskId: null, search: '', request: 0, loading: false, action: false, chart: null,
+  }]));
+  const liveConnection = {
+    dialog: document.getElementById('live-connection-dialog'),
+    form: document.getElementById('live-connection-form'),
+    environment: document.getElementById('live-connection-environment'),
+    status: document.getElementById('live-connection-status'),
+    fields: document.getElementById('live-connection-fields'),
+    key: document.getElementById('live-api-key'),
+    secret: document.getElementById('live-api-secret'),
+    error: document.getElementById('live-connection-error'),
+    close: document.getElementById('live-connection-close'),
+    check: document.getElementById('live-connection-check'),
+    save: document.getElementById('live-connection-save'),
+    operation: null,
+  };
+  const liveStatusNames = {
+    draft: '草稿', running: '运行中', waiting: '等待价格', paused: '暂停开仓',
+    takeover: '人工接管', blocked: '待核对', recovering: '对账中', protecting: '挂保护单中',
+  };
   const emaStrategyDefaults = {prior_bars: 3, exit_model: 'rr15'};
   const dmiFields = [
     ['length', '肯特纳周期 · 根', 'min="2" max="500" step="1"'],
@@ -36,14 +69,21 @@
   const reasonNames = {stop: '止损', stop_loss: '止损', stop_gap: '跳空止损', target: '固定止盈', take_profit: '固定止盈', ema_slow_close: 'EMA变缓', ema_turn_close: 'EMA转向', manual_close: '手动平仓', manual_stop: '手动平仓并结束', close: '手动平仓', long_exit: '多单平仓条件', short_exit: '空单平仓条件'};
   const state = {
     bootstrap: null, tasks: [], view: 'task', taskId: null, detail: null,
+    folders: null, collapsedFolders: new Set(), folderEdit: null,
     tab: 'trades', selectedTrade: null, taskRequest: 0, taskBusy: false,
     taskError: '', actionBusy: false, deletingTaskId: null, deletedTaskIds: new Set(), search: '', tradeFilter: 'all',
     showOscillator: true, showPositions: true, wizard: null, editor: null,
     charts: null, shellTaskId: null, tabSignature: null, tabUi: new Map(), history: null, focusRequest: 0,
     lastListRefresh: 0, lastBootstrapRefresh: 0, taskListRevision: 0,
     wecomConfigured: false, wecomRevision: 0, wecomOperation: null, wecomPending: new Set(),
+    liveEnvironment: 'demo', liveConfig: null, wecomEnvironment: null,
+    get live() { return liveSessions[this.liveEnvironment]; },
   };
   try { state.taskId = localStorage.getItem(STORAGE_KEY); } catch (_) { /* Storage is optional. */ }
+  try {
+    const stored = JSON.parse(localStorage.getItem(COLLAPSED_FOLDERS_KEY));
+    if (Array.isArray(stored)) state.collapsedFolders = new Set(stored);
+  } catch (_) { /* Storage is optional. */ }
   const clone = value => JSON.parse(JSON.stringify(value));
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
   const finite = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
@@ -67,6 +107,7 @@
   const inputField = (label, name, value, attrs = '', hint = '') => `<label class="field"><span>${esc(label)}</span><input data-wizard="${esc(name)}" value="${esc(value)}" ${attrs}>${hint ? `<small>${esc(hint)}</small>` : ''}</label>`;
   const detailItem = (label, value, cls = '') => `<div class="detail-item ${cls}"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`;
   let toastTimer;
+  let sidebarMarkup;
 
   function notify(message, error = false) {
     const toast = document.getElementById('toast');
@@ -88,6 +129,10 @@
       if (error instanceof TypeError) throw new Error('无法连接本地后台，请确认服务仍在运行。');
       throw error;
     } finally { clearTimeout(timer); }
+  }
+
+  function liveApi(path = '', options, environment = state.liveEnvironment) {
+    return api(`/api/live${path}?environment=${encodeURIComponent(environment)}`, options);
   }
 
   function strategies() { return state.bootstrap?.strategies || []; }
@@ -115,15 +160,97 @@
     try { if (state.taskId) localStorage.setItem(STORAGE_KEY, state.taskId); else localStorage.removeItem(STORAGE_KEY); } catch (_) { /* Optional preference. */ }
   }
 
+  function folderKey(id, environment) {
+    return environment ? `${environment}-${id}` : id;
+  }
+
+  function setFolderCollapsed(id, collapsed, environment = state.view === 'live' ? state.liveEnvironment : null) {
+    const key = folderKey(id, environment);
+    if (collapsed) state.collapsedFolders.add(key);
+    else state.collapsedFolders.delete(key);
+    try { localStorage.setItem(COLLAPSED_FOLDERS_KEY, JSON.stringify([...state.collapsedFolders])); }
+    catch (_) { /* Storage is optional. */ }
+  }
+
+  function taskButton(task) {
+    const strategy = taskStrategy(task), account = task.account || {};
+    return `<button type="button" class="task-item" data-task-id="${esc(task.id)}" data-sidebar-key="task-${esc(task.id)}" aria-pressed="${state.view === 'task' && state.taskId === task.id}"><strong>${esc(task.name)}</strong><span class="task-meta">${esc(task.symbol)} · ${esc(task.interval)}${strategy.name ? ` · ${esc(strategy.name)}` : ''}</span><span class="task-state"><span class="${task.status === 'error' ? 'negative' : task.status === 'running' && !task.end_requested ? 'positive' : 'muted'}">${esc(statusNames[displayStatus(task)] || task.status)}</span>${finite(account.equity) ? `<span class="tabular">${number(account.equity)} U</span>` : ''}</span></button>`;
+  }
+
+  function liveTaskButton(task) {
+    return `<button class="task-item" type="button" data-action="live-select" data-live-id="${esc(task.id)}"
+      data-sidebar-key="${state.liveEnvironment}-${esc(task.id)}" aria-pressed="${task.id === state.live.taskId}">
+      <strong>${esc(task.name)}</strong><span class="task-meta">${esc(task.symbol)} · ${esc(task.interval)}</span>
+      <span class="task-state">${esc(liveStatusNames[task.status] || task.status || '待核对')}</span>
+    </button>`;
+  }
+
   function renderSidebar() {
-    document.getElementById('task-count').textContent = state.tasks.length;
-    document.getElementById('library-nav').setAttribute('aria-pressed', state.view === 'library' || state.view === 'editor');
-    const query = state.search.trim().toLowerCase();
-    const items = state.tasks.filter(task => `${task.name} ${task.symbol} ${task.interval} ${taskStrategy(task).name || ''}`.toLowerCase().includes(query));
-    document.getElementById('task-list').innerHTML = items.length ? items.map(task => {
-      const strategy = taskStrategy(task), account = task.account || {};
-      return `<button type="button" class="task-item" data-task-id="${esc(task.id)}" aria-pressed="${state.view === 'task' && state.taskId === task.id}"><strong>${esc(task.name)}</strong><span class="task-meta">${esc(task.symbol)} · ${esc(task.interval)}${strategy.name ? ` · ${esc(strategy.name)}` : ''}</span><span class="task-state"><span class="${task.status === 'error' ? 'negative' : task.status === 'running' && !task.end_requested ? 'positive' : 'muted'}">${esc(statusNames[displayStatus(task)] || task.status)}</span>${finite(account.equity) ? `<span class="tabular">${number(account.equity)} U</span>` : ''}</span></button>`;
-    }).join('') : `<p class="sidebar-empty">${query ? '没有匹配的任务。' : '还没有模拟任务。点击“新建”配置第一个任务。'}</p>`;
+    const environment = state.view === 'live' ? state.liveEnvironment : null;
+    const liveMode = Boolean(environment);
+    const listing = liveMode ? state.live.overview : state;
+    const tasks = listing?.tasks || [];
+    const folders = listing?.folders || [];
+    const renderTask = liveMode ? liveTaskButton : taskButton;
+    const taskLabel = {production: '正式子账户任务', demo: '合约测试任务'}[environment] || '模拟任务';
+    const search = liveMode ? state.live.search : state.search;
+    const searchInput = document.getElementById('task-search');
+    const library = document.getElementById('library-nav');
+    const taskList = document.getElementById('task-list');
+    document.getElementById('sidebar-title').textContent = liveMode ? taskLabel : '我的任务';
+    document.getElementById('sidebar-account-note').textContent = liveMode ? '任务共用同一合约账户' : '每个任务拥有独立账户';
+    document.getElementById('task-count').textContent = listing ? tasks.length : '—';
+    document.getElementById('new-task').hidden = liveMode;
+    document.getElementById('new-folder').hidden = !Array.isArray(listing?.folders);
+    library.hidden = liveMode;
+    library.setAttribute('aria-pressed', state.view === 'library' || state.view === 'editor');
+    document.getElementById('paper-nav').setAttribute('aria-pressed', !liveMode);
+    document.getElementById('live-nav').setAttribute('aria-pressed', liveMode);
+    taskList.setAttribute('aria-label', taskLabel);
+    if (searchInput.value !== search) searchInput.value = search;
+    searchInput.placeholder = liveMode ? '搜索本环境任务、币种…' : '搜索任务、币种…';
+    searchInput.disabled = liveMode && !tasks.length && !folders.length;
+    const query = search.trim().toLowerCase();
+    const matches = task => `${task.name} ${task.symbol} ${task.interval} ${taskStrategy(task).name || ''}`.toLowerCase().includes(query);
+
+    const groups = new Map(folders.map(folder => [folder.id, []]));
+    const unfiled = [];
+    for (const task of tasks) {
+      const group = groups.get(task.folder_id);
+      if (group) group.push(task);
+      else unfiled.push(task);
+    }
+    const sections = [];
+    for (const folder of folders) {
+      const tasks = groups.get(folder.id);
+      const nameMatches = folder.name.toLowerCase().includes(query);
+      const visible = nameMatches ? tasks : tasks.filter(matches);
+      if (query && !nameMatches && !visible.length) continue;
+      const key = folderKey(folder.id, environment);
+      const expanded = Boolean(query) || !state.collapsedFolders.has(key);
+      const id = esc(folder.id), name = esc(folder.name);
+      const content = visible.length ? visible.map(renderTask).join('') : '<p class="sidebar-empty">暂无任务</p>';
+      sections.push(`<section class="task-folder"><div class="task-folder-heading"><button type="button" class="folder-toggle" data-action="toggle-folder" data-folder-id="${id}" data-sidebar-key="toggle-${esc(key)}" aria-controls="tasks-${id}" aria-expanded="${expanded}"${query ? ' disabled' : ''}><span class="folder-chevron" aria-hidden="true">›</span><span class="folder-label">${name}</span><span class="folder-count">${visible.length}</span></button><button type="button" class="folder-edit" data-action="edit-folder" data-folder-id="${id}" data-sidebar-key="edit-${esc(key)}" aria-label="编辑文件夹 ${name}">⋯</button></div><div id="tasks-${id}" class="folder-tasks"${expanded ? '' : ' hidden'}>${content}</div></section>`);
+    }
+    const loose = unfiled.filter(matches);
+    if (loose.length) {
+      if (folders.length) sections.push('<div class="unfiled-heading">未归类任务</div>');
+      sections.push(...loose.map(renderTask));
+    }
+    let empty = liveMode ? '当前环境还没有任务。' : '还没有模拟任务。点击“新建”配置第一个任务。';
+    if (!listing) empty = state.live.error ? '任务列表加载失败。' : '正在加载任务…';
+    else if (query) empty = '没有匹配的任务或文件夹。';
+    const html = sections.join('') || `<p class="sidebar-empty">${empty}</p>`;
+    taskList.classList.toggle('has-folders', Boolean(folders.length));
+    setSidebarMarkup(taskList, html);
+  }
+
+  function setSidebarMarkup(taskList, html) {
+    if (sidebarMarkup === html) return;
+    const focused = taskList.contains(document.activeElement) && document.activeElement.dataset.sidebarKey;
+    taskList.innerHTML = html;
+    if (focused) taskList.querySelector(`[data-sidebar-key="${CSS.escape(focused)}"]`)?.focus({preventScroll: true});
+    sidebarMarkup = html;
   }
 
   function renderEmpty(message = '') {
@@ -137,7 +264,10 @@
     try {
       const data = await api('/api/bootstrap');
       data.tasks = (data.tasks || []).filter(task => !state.deletedTaskIds.has(task.id));
-      if (listRevision === state.taskListRevision) state.tasks = data.tasks;
+      if (listRevision === state.taskListRevision) {
+        state.tasks = data.tasks;
+        state.folders = Array.isArray(data.folders) ? data.folders : null;
+      }
       else data.tasks = state.tasks;
       state.bootstrap = data; state.lastBootstrapRefresh = Date.now();
       if (wecomRevision === state.wecomRevision) {
@@ -147,17 +277,16 @@
       }
       statusLabel.textContent = data.market?.error ? '后台已连接 · 行情目录待恢复' : '后台已连接 · 公开行情';
       statusLabel.classList.toggle('is-error', Boolean(data.market?.error));
-      statusLabel.title = data.market?.error || '模拟资金在本地记账，不连接交易账户。';
-      if (data.app?.name) document.title = `${data.app.name} · 策略验证工作台`;
+      statusLabel.title = data.market?.error || '币安公开行情连接状态';
       renderSidebar();
-      if (initial) {
+      if (initial && state.view === 'task') {
         if (!state.tasks.some(task => task.id === state.taskId)) state.taskId = state.tasks[0]?.id || null;
         if (state.taskId) openTask(state.taskId); else renderEmpty();
       }
       return true;
     } catch (error) {
       statusLabel.textContent = '后台未连接'; statusLabel.classList.add('is-error'); statusLabel.title = error.message;
-      if (initial) renderEmpty(error.message); else notify(error.message, true);
+      if (initial && state.view === 'task') renderEmpty(error.message); else notify(error.message, true);
       return false;
     }
   }
@@ -167,14 +296,16 @@
     try {
       const data = await api('/api/tasks');
       if (listRevision !== state.taskListRevision) return;
-      state.tasks = (data.tasks || []).filter(task => !state.deletedTaskIds.has(task.id)); state.lastListRefresh = Date.now(); renderSidebar();
+      state.tasks = (data.tasks || []).filter(task => !state.deletedTaskIds.has(task.id));
+      state.folders = Array.isArray(data.folders) ? data.folders : null;
+      state.lastListRefresh = Date.now(); renderSidebar();
     } catch (_) { /* The selected task connection displays failures without replacing its last valid data. */ }
   }
 
   function openTask(id) {
     if (state.deletedTaskIds.has(id)) return;
     if (state.view === 'task' && state.taskId === id && state.detail) { loadTask(true); return; }
-    state.view = 'task'; state.taskId = id; state.detail = null; state.taskError = '';
+    leaveTaskView('task'); state.taskId = id; state.detail = null; state.taskError = '';
     state.selectedTrade = null; state.tab = 'trades'; state.taskRequest++; state.taskBusy = false;
     state.tabUi.clear(); state.focusRequest++; state.history = newHistory(id);
     state.shellTaskId = null; destroyCharts(); rememberTask(); renderSidebar();
@@ -216,6 +347,7 @@
     const canForceStop = ['starting', 'running', 'paused', 'error'].includes(task.status);
     const restartable = task.status === 'stopped' && task.can_restart;
     let buttons = `<button class="button" data-action="copy-task"${busy}>复制配置</button>`;
+    if (eligibleLiveSource(task)) buttons += `<button class="button" data-action="live-deploy"${busy}>部署到实盘</button>`;
     if (task.status === 'draft') buttons += `<button class="button" data-action="edit-draft"${busy}>继续配置</button><button class="button button-primary" data-action="task-start"${busy}>启动模拟</button>`;
     if ((task.status === 'running' || connectionPause) && !ending) buttons += `<button class="button" data-action="task-pause"${busy}>暂停模拟</button>`;
     if (task.status === 'paused' && !ending && !connectionPause) buttons += `<button class="button button-primary" data-action="task-resume"${busy}>恢复模拟</button>`;
@@ -227,7 +359,8 @@
     if (canForceStop) buttons += `<button class="button button-danger" data-action="task-force_stop"${busy}>强制结束</button>`;
     if (restartable) buttons += `<button class="button button-primary" data-action="task-restart"${busy}>重新启动</button>`;
     if (canDeleteTask(data)) buttons += `<button class="button button-danger" data-action="delete-task"${busy}>${state.deletingTaskId === task.id ? '正在删除…' : '删除任务'}</button>`;
-    document.getElementById('task-header').innerHTML = `<div class="eyebrow">独立模拟任务 / ${esc(task.symbol)} · ${esc(task.interval)}</div><div class="row"><div class="actions"><h1>${esc(task.name)}</h1>${statusBadge(displayStatus(task))}<button class="button button-small" type="button" data-action="rename-task"${busy}>改名</button></div><div class="actions">${buttons}</div></div><p class="subtitle">${esc(strategy.name || '策略')} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '手动策略' : '代码策略'}${strategy.kind === 'code' && strategy.params ? ` · ${esc(codeRuleSummary(strategy))}` : ''} · ${task.started_at_ms ? `开始于 ${fullDate(task.started_at_ms)}` : '尚未启动'}</p>`;
+    const folderButton = state.folders === null ? '' : `<button class="button button-small" type="button" data-action="move-task-folder"${busy}>移动到文件夹</button>`;
+    document.getElementById('task-header').innerHTML = `<div class="eyebrow">独立模拟任务 / ${esc(task.symbol)} · ${esc(task.interval)}</div><div class="row"><div class="actions"><h1>${esc(task.name)}</h1>${statusBadge(displayStatus(task))}<button class="button button-small" type="button" data-action="rename-task"${busy}>改名</button>${folderButton}</div><div class="actions">${buttons}</div></div><p class="subtitle">${esc(strategy.name || '策略')} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '手动策略' : '代码策略'}${strategy.kind === 'code' && strategy.params ? ` · ${esc(codeRuleSummary(strategy))}` : ''} · ${task.started_at_ms ? `开始于 ${fullDate(task.started_at_ms)}` : '尚未启动'}</p>`;
     const connection = task.connection || {};
     let notice = '';
     if (state.taskError) notice = `<div class="notice error">页面与后台连接中断：${esc(state.taskError)} 下方保留最后一次成功读取的数据。</div>`;
@@ -402,7 +535,648 @@
     main.innerHTML = `<div class="eyebrow">策略库 / 可复用规则</div><div class="row"><h1>保存规则，独立验证</h1><button class="button button-primary" data-action="new-strategy">＋ 创建简单策略</button></div><p class="subtitle">手动策略用普通表单编排；复杂策略通过代码接入。每次运行固定自己的规则快照。</p><div class="library-grid gap">${strategies().map(strategy => `<section class="panel strategy-card"><div><span class="pill">${strategy.kind === 'manual' ? '手动策略' : '代码部署'} · v${esc(strategy.version)}</span></div><h3>${esc(strategy.name)}</h3><p>${esc(strategy.description || (strategy.kind === 'manual' ? manualSummary(strategy.definition) : '已接入的代码策略，在创建任务时配置公开参数。'))}</p><div class="actions"><button class="button button-primary" data-use-strategy="${esc(strategy.id)}">创建模拟任务</button>${strategy.kind === 'manual' ? `<button class="button" data-edit-strategy="${esc(strategy.id)}">${strategy.id.startsWith('builtin_') ? '编辑并另存' : '编辑为新版本'}</button>` : ''}<button class="button button-small" data-inspect-strategy="${esc(strategy.id)}">规则详情</button></div><div id="strategy-detail-${esc(strategy.id)}" hidden></div></section>`).join('') || '<div class="panel empty">策略库暂时没有已保存的策略。可以先创建简单策略。</div>'}</div><section class="notice gap">“同向交叉关键K”保留交叉前连续同向、交叉后等待关键K及分阶段退出，使用代码模板。手动编辑器中的同根交叉条件不是这套复杂策略的替代品。</section>`;
   }
 
-  function leaveTaskView(view) { state.view = view; state.taskRequest++; state.taskBusy = false; state.shellTaskId = null; destroyCharts(); }
+  function leaveTaskView(view) {
+    if (state.view === 'live' && view !== 'live') {
+      state.live.request++;
+      state.live.loading = false;
+      clearLiveChart();
+    }
+    state.view = view;
+    main.setAttribute('aria-label', view === 'live' ? '实盘交易工作区' : '模拟交易工作区');
+    document.getElementById('workspace-footer').textContent = view === 'live'
+      ? '币安 U 本位永续 · 北京时间 UTC+8' : '公开行情 · 独立模拟资金 · 北京时间 UTC+8';
+    state.taskRequest++;
+    state.taskBusy = false;
+    state.shellTaskId = null;
+    destroyCharts();
+  }
+
+  function eligibleLiveSource(task) {
+    return task?.interval === '1h' && taskStrategy(task).id === KELTNER_DMI_STRATEGY && task.status !== 'draft';
+  }
+
+  function openLive(id = state.live.taskId) {
+    if (state.view !== 'live') {
+      leaveTaskView('live');
+      main.innerHTML = `
+        <div class="row live-heading">
+          <h1>实盘交易</h1>
+          <nav id="live-env-nav" class="mode-switch" aria-label="实盘执行环境">
+            ${Object.entries(liveEnvironments).map(([environment, label]) =>
+              `<button class="button" type="button" data-action="live-environment" data-environment="${environment}" aria-pressed="false">${label}</button>`).join('')}
+          </nav>
+        </div>
+        <section id="live-account"></section>
+        <section id="live-task-detail" aria-label="实盘任务详情"></section>`;
+    }
+    if (id !== state.live.taskId) {
+      clearLiveChart();
+      state.live.detail = null;
+    }
+    state.live.taskId = id;
+    renderLive();
+    loadLive(true);
+  }
+
+  function switchLiveEnvironment(environment, id) {
+    if (!Object.hasOwn(liveEnvironments, environment)) return;
+    if (environment === state.liveEnvironment) {
+      if (id) openLive(id);
+      return;
+    }
+    state.live.request++;
+    state.live.loading = false;
+    clearLiveChart();
+    document.getElementById('live-task-detail')?.replaceChildren();
+    state.liveEnvironment = environment;
+    openLive(id);
+  }
+
+  async function loadLive(force = false) {
+    const environment = state.liveEnvironment;
+    const live = state.live;
+    if (state.view !== 'live' || (!force && (live.loading || live.action))) return;
+    const request = ++live.request;
+    const id = live.taskId;
+    live.loading = true;
+    const current = () => request === live.request && state.view === 'live' && state.liveEnvironment === environment;
+    try {
+      const overview = await liveApi('', undefined, environment);
+      if (!current()) return;
+      if (overview.environment !== environment) throw new Error('后台返回的执行环境与当前选择不符，请刷新或重启服务。');
+      const selected = overview.tasks?.some(task => task.id === id) ? id : overview.tasks?.[0]?.id || null;
+      if (selected !== live.taskId) {
+        clearLiveChart();
+        live.detail = null;
+        live.taskId = selected;
+      }
+      live.overview = overview;
+      live.error = '';
+      renderLive();
+      if (liveConnection.dialog.open) renderLiveConnection();
+      if (wecom.dialog.open && state.wecomEnvironment === environment) updateWecomDialog();
+      if (!selected) return;
+      const detail = await liveApi(`/tasks/${encodeURIComponent(selected)}`, undefined, environment);
+      if (!current() || live.taskId !== selected) return;
+      live.detail = detail;
+      renderLive();
+    } catch (error) {
+      if (!current()) return;
+      live.error = error.message;
+      renderLive();
+    } finally {
+      if (request === live.request) live.loading = false;
+    }
+  }
+
+  function liveEnvironment(environment = state.liveEnvironment) {
+    return `币安${liveEnvironments[environment]}`;
+  }
+
+  const connectionStatuses = {
+    unconfigured: ['API 未配置', ''],
+    available: ['API 可用', 'positive'],
+    unavailable: ['API 不可用', 'negative'],
+    unchecked: ['API 待验证', 'warning-text'],
+  };
+
+  function connectionInfo(environment = state.liveEnvironment) {
+    const overview = state.live.overview;
+    return overview?.api_connections?.[environment] ||
+      (environment === overview?.environment ? overview?.api_connection : null);
+  }
+
+  function clearLiveConnectionFields() {
+    liveConnection.key.value = '';
+    liveConnection.secret.value = '';
+  }
+
+  function renderLiveConnection() {
+    const info = connectionInfo(liveConnection.environment.value);
+    const canConfigure = info?.can_configure === true;
+    const busy = Boolean(liveConnection.operation);
+    const [label, tone] = connectionStatuses[info?.status] || ['正在读取 API 状态', ''];
+    const source = {keychain: '系统钥匙串', environment: '服务端环境变量'}[info?.source];
+    const parts = [
+      label,
+      info?.message,
+      source ? `凭据来源 ${source}` : '',
+      info?.checked_ms ? `上次验证 ${fullDate(info.checked_ms)}` : '',
+    ].filter(Boolean);
+    liveConnection.status.textContent = parts.join(' · ');
+    liveConnection.status.className = `notice gap-small ${tone === 'negative' ? 'error' : tone === 'warning-text' ? 'warning' : ''}`;
+    liveConnection.environment.disabled = liveConnection.close.disabled = busy;
+    liveConnection.fields.hidden = !canConfigure;
+    liveConnection.key.disabled = liveConnection.secret.disabled = busy || !canConfigure;
+    liveConnection.save.hidden = !canConfigure;
+    liveConnection.save.disabled = busy || !canConfigure;
+    liveConnection.save.textContent = liveConnection.operation === 'save' ? '正在验证并保存…' : '验证并保存';
+    liveConnection.check.disabled = busy || !info || info.status === 'unconfigured';
+    liveConnection.check.textContent = liveConnection.operation === 'check' ? '正在验证…' : '验证已保存凭据';
+  }
+
+  function openLiveConnection() {
+    if (liveConnection.dialog.open) return;
+    liveConnection.environment.value = state.liveEnvironment;
+    liveConnection.error.hidden = true;
+    clearLiveConnectionFields();
+    renderLiveConnection();
+    liveConnection.dialog.showModal();
+  }
+
+  async function submitLiveConnection(operation) {
+    if (liveConnection.operation) return;
+    const environment = liveConnection.environment.value;
+    const info = connectionInfo(environment);
+    const saving = operation === 'save';
+    if (saving ? info?.can_configure !== true : !info || info.status === 'unconfigured') return;
+    const body = {environment};
+    if (saving) {
+      body.api_key = liveConnection.key.value.trim();
+      body.api_secret = liveConnection.secret.value.trim();
+    }
+    clearLiveConnectionFields();
+    if (saving && (!body.api_key || !body.api_secret)) {
+      liveConnection.error.textContent = '请输入 API Key 和 API Secret。';
+      liveConnection.error.hidden = false;
+      return;
+    }
+    liveConnection.operation = operation;
+    liveConnection.error.hidden = true;
+    renderLiveConnection();
+    const showError = message => {
+      const containsCredential = saving && [body.api_key, body.api_secret].some(value => message.includes(value));
+      liveConnection.error.textContent = containsCredential ? '验证失败，请检查 API 凭据和权限。' : message;
+      liveConnection.error.hidden = false;
+    };
+    try {
+      const updated = await liveApi(saving ? '/connection' : '/connection/check', {
+        method: 'POST', body: JSON.stringify(body),
+      }, environment);
+      if (saving && updated.status !== 'available') {
+        showError(updated.message || '验证失败，请检查 API 凭据和权限。');
+        return;
+      }
+      state.live.request++;
+      state.live.loading = false;
+      const overview = state.live.overview;
+      if (overview) {
+        overview.api_connections = {...overview.api_connections, [environment]: updated};
+        if (environment === overview.environment) overview.api_connection = updated;
+      }
+      renderLive();
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      liveConnection.operation = null;
+      renderLiveConnection();
+      loadLive(true);
+    }
+  }
+
+  liveConnection.form.addEventListener('submit', event => {
+    event.preventDefault();
+    submitLiveConnection('save');
+  });
+  liveConnection.check.addEventListener('click', () => submitLiveConnection('check'));
+  liveConnection.close.addEventListener('click', () => liveConnection.dialog.close());
+  liveConnection.environment.addEventListener('change', () => {
+    liveConnection.error.hidden = true;
+    clearLiveConnectionFields();
+    renderLiveConnection();
+  });
+  liveConnection.dialog.addEventListener('cancel', event => {
+    if (liveConnection.operation) event.preventDefault();
+  });
+  liveConnection.dialog.addEventListener('close', clearLiveConnectionFields);
+
+  function liveButton(action, label, options = {}) {
+    const {id = '', disabled = false, style = ''} = options;
+    return `<button class="button ${style}" type="button" data-action="live-${action}"${id ? ` data-live-id="${esc(id)}"` : ''}${disabled || state.live.action ? ' disabled' : ''}>${label}</button>`;
+  }
+
+  function liveSetMarkup(container, markup) {
+    if (container?.dataset.lastMarkup === markup) return;
+    const focused = container.contains(document.activeElement) && document.activeElement;
+    const key = focused ? [focused.dataset.action, focused.dataset.liveId] : null;
+    container.innerHTML = markup;
+    container.dataset.lastMarkup = markup;
+    if (key) {
+      [...container.querySelectorAll('[data-action]')].find(button =>
+        button.dataset.action === key[0] && button.dataset.liveId === key[1])?.focus({preventScroll: true});
+    }
+  }
+
+  function renderLive() {
+    const accountPane = document.getElementById('live-account');
+    if (!accountPane || state.view !== 'live') return;
+    renderSidebar();
+    for (const button of document.querySelectorAll('#live-env-nav button')) {
+      button.setAttribute('aria-pressed', button.dataset.environment === state.liveEnvironment);
+    }
+    const live = state.live;
+    const overview = live.overview;
+    const errors = live.error ? `<p class="notice error gap-small" role="alert">${esc(live.error)}</p>` : '';
+    if (!overview) {
+      liveSetMarkup(accountPane, errors || '<p class="notice gap">正在读取交易执行服务。</p>');
+      return;
+    }
+    const account = overview.account || {};
+    const limits = overview.limits || {};
+    const limitsReady = Number(limits.max_notional) > 0 && Number(limits.daily_loss) > 0;
+    let connection = '执行服务已启用';
+    if (!overview.configured) connection = '等待服务端配置子账户凭据';
+    else if (!overview.enabled) connection = '执行服务当前停用';
+    else if (overview.paused) connection = '全账户暂停开仓';
+    else if (overview.connected === false) connection = overview.message || '等待币安连接';
+    const [apiStatus, apiTone] = connectionStatuses[connectionInfo()?.status] || [];
+    liveSetMarkup(accountPane, `
+      <div class="live-environment gap ${overview.environment === 'production' ? 'is-production' : ''}">
+        <div><h2>${liveEnvironment()}</h2><p>${esc(connection)}${apiStatus ? ` · <span class="${apiTone}">${apiStatus}</span>` : ''}</p></div>
+        <div class="actions">
+          ${liveButton('connection', '币安 API 设置')}
+          ${liveButton('limits', '账户风控')}
+          ${liveButton(overview.paused ? 'resume-all' : 'pause-all', overview.paused ? '恢复账户开仓' : '暂停账户开仓',
+            {disabled: overview.paused && (!overview.enabled || !limitsReady), style: overview.paused ? '' : 'button-danger'})}
+        </div>
+      </div>
+      ${errors}
+      <div class="kpis" aria-label="子账户摘要">
+        ${[['账户权益', account.equity], ['可用保证金', account.available], ['总敞口', account.notional],
+           ['今日净盈亏', account.daily_pnl]].map(([label, value]) => `
+          <div class="kpi"><span class="kpi-label">${label} · USDT</span>
+          <strong class="kpi-value ${label === '今日净盈亏' ? pnlClass(value) : ''}">${label === '今日净盈亏' ? signed(value) : number(value)}</strong></div>`).join('')}
+      </div>
+      <p class="subtitle">账户总敞口上限 ${number(limits.max_notional)} USDT · 单日亏损上限 ${number(limits.daily_loss)} USDT</p>
+      ${overview.tasks?.length ? '' : '<p class="notice gap">在已验证的 1 小时双肯特纳 + DMI 模拟任务中选择「部署到实盘」。</p>'}`);
+    const task = overview.tasks?.find(item => item.id === live.taskId);
+    renderLiveTask(task, limitsReady);
+  }
+
+  function renderLiveTask(task, limitsReady) {
+    const live = state.live;
+    const pane = document.getElementById('live-task-detail');
+    if (!task) {
+      clearLiveChart();
+      pane.replaceChildren();
+      return;
+    }
+    if (pane.dataset.taskId !== task.id || !pane.firstChild) {
+      clearLiveChart();
+      pane.dataset.taskId = task.id;
+      pane.innerHTML = `
+        <section id="live-task-summary" class="panel section-gap"></section>
+        <section id="live-chart-panel" class="panel chart-panel gap" hidden>
+          <h3>${esc(task.symbol)} · ${esc(task.interval)}</h3>
+          <div id="live-chart-legend" class="chart-legend"></div>
+          <div id="live-price-chart" class="live-price-chart"></div>
+          <div id="live-oscillator-chart" class="live-oscillator-chart" hidden></div>
+          <p class="chart-note">同一根 K 线的成交标记可能重合，实际时点和成交价以交易明细为准。</p>
+        </section>
+        <section id="live-trade-list" class="gap"></section>
+        <section id="live-event-list" class="gap"></section>`;
+    }
+    const config = task.config || {};
+    const position = task.position;
+    const signal = task.signal;
+    const {configured, enabled, paused} = live.overview;
+    const blockers = [];
+    if (!limitsReady) blockers.push('在「账户风控」保存账户总敞口上限和账户单日亏损上限');
+    if (!configured) blockers.push('在「币安 API 设置」配置当前环境的凭据');
+    else if (!enabled) blockers.push('启用当前环境的执行服务');
+    if (paused) blockers.push('恢复账户开仓');
+    const canRun = blockers.length === 0;
+    const showBlockers = !canRun && ['draft', 'paused', 'takeover', 'blocked'].includes(task.status);
+    const message = showBlockers ? `启动或恢复任务前请${blockers.join('，并')}` : task.message;
+    let executionButtons = '';
+    if (task.status === 'draft') executionButtons = liveButton('start', '启动执行', {id: task.id, style: 'button-primary', disabled: !canRun});
+    else if (['paused', 'takeover', 'blocked'].includes(task.status)) {
+      executionButtons = liveButton('resume', '恢复自动管理', {id: task.id, style: 'button-primary', disabled: !canRun});
+    } else executionButtons = liveButton('pause', '暂停开仓', {id: task.id});
+    const source = state.tasks.find(item => item.id === task.source_task_id);
+    const strategy = task.strategy || taskStrategy(source);
+    liveSetMarkup(document.getElementById('live-task-summary'), `
+      <div class="row">
+        <div><h2>${esc(task.name)}</h2><p class="subtitle">${esc(task.symbol)} · ${esc(task.interval)} · ${esc(liveStatusNames[task.status] || task.status || '待核对')}</p></div>
+        <div class="actions">
+          ${source ? liveButton('source', '查看模拟来源', {id: source.id}) : ''}
+          ${Array.isArray(live.overview.folders) ? liveButton('move-folder', '移动到文件夹', {id: task.id}) : ''}
+          ${liveButton('edit', '调整资金参数', {id: task.id})}
+          ${executionButtons}
+          ${!['draft', 'takeover'].includes(task.status) ? liveButton('takeover', '人工接管', {id: task.id}) : ''}
+        </div>
+      </div>
+      ${strategy.id === KELTNER_DMI_STRATEGY && strategy.params ? `<p class="subtitle">${esc(codeRuleSummary(strategy))}</p>` : ''}
+      ${message ? `<p class="notice gap-small${showBlockers ? ' warning' : ''}">${esc(message)}</p>` : ''}
+      <div class="detail-grid">
+        ${detailItem('每笔保证金 · USDT', number(config.margin))}
+        ${detailItem('杠杆', finite(config.leverage) ? `${config.leverage} 倍` : '—')}
+        ${detailItem('单笔计划亏损上限 · USDT', number(config.max_loss))}
+        ${detailItem('状态更新时间', fullDate(task.updated_ms))}
+      </div>
+      ${position ? `<div class="live-trade-summary gap">
+        <div class="row"><h3>当前持仓</h3><span class="${position.protected ? 'positive' : 'warning-text'}">${position.protected ? '止损已确认' : '待核对保护单'}</span></div>
+        <div class="detail-grid">
+          ${detailItem('方向', liveSide(position.side))}${detailItem('数量', price(position.quantity))}${detailItem('实际入场均价', price(position.entry_price))}
+          ${detailItem('标记价格', price(position.mark_price))}${detailItem('浮动盈亏 · USDT', signed(position.unrealized_pnl), pnlClass(position.unrealized_pnl))}
+          ${detailItem('预计强平价', price(position.liquidation_price))}${detailItem('止损', price(position.stop))}${detailItem('止盈', price(position.target))}
+        </div>
+      </div>` : ''}
+      ${signal ? `<div class="live-trade-summary gap">
+        <div class="row"><h3>最近开仓信号</h3><time class="muted">${fullDate(signal.close_ms)}</time></div>
+        <div class="detail-grid">
+          ${detailItem('方向', liveSide(signal.side))}${detailItem('进场参考价', price(signal.reference))}
+          ${detailItem('策略止损', price(signal.stop))}${detailItem('策略止盈', price(signal.target))}
+        </div>
+      </div>` : ''}`);
+    if (live.detail?.task?.id !== task.id) {
+      liveSetMarkup(document.getElementById('live-trade-list'), '<p class="notice">正在读取该任务的成交与事件。</p>');
+      return;
+    }
+    renderLiveTrades(live.detail.trades);
+    renderLiveEvents(live.detail.events);
+    renderLiveChart(live.detail);
+  }
+
+  function liveSide(side) {
+    if (side === 'long' || side === 'BUY' || side === 1) return '做多';
+    if (side === 'short' || side === 'SELL' || side === -1) return '做空';
+    return '—';
+  }
+
+  function renderLiveTrades(trades = []) {
+    const rows = [...trades].reverse().map(trade => `<tr>
+      <td>${liveSide(trade.side)}</td><td>${fullDate(trade.entry_time_ms)}</td>
+      <td>${price(trade.entry_reference)}</td><td>${price(trade.entry_fill)}</td><td>${price(trade.quantity)}</td>
+      <td>${price(trade.initial_stop ?? trade.stop)}</td><td>${price(trade.target)}</td>
+      <td>${fullDate(trade.exit_time_ms)}</td><td>${price(trade.exit_fill)}</td>
+      <td class="${pnlClass(trade.net_pnl)}">${signed(trade.net_pnl)}</td></tr>`).join('');
+    const content = rows ? `<div class="table-wrap gap-small"><table><thead><tr>
+      <th>方向</th><th>开仓时间</th><th>参考价</th><th>开仓均价</th><th>数量</th><th>止损</th><th>止盈</th>
+      <th>平仓时间</th><th>平仓均价</th><th>净盈亏 · USDT</th>
+    </tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="notice gap-small">该任务暂无实际成交。</p>';
+    liveSetMarkup(document.getElementById('live-trade-list'), `<h3>交易明细</h3>${content}`);
+  }
+
+  function renderLiveEvents(events = []) {
+    const rows = [...events].sort((a, b) => Number(b.time_ms) - Number(a.time_ms)).map(event => `
+      <article class="log-item"><time>${fullDate(event.time_ms)}</time><span class="log-type">${esc(event.type)}</span>
+      <p>${esc(event.message)}</p></article>`).join('');
+    liveSetMarkup(document.getElementById('live-event-list'), `<h3>执行事件</h3>${rows ?
+      `<div class="log-list gap-small">${rows}</div>` : '<p class="notice gap-small">暂无执行事件。</p>'}`);
+  }
+
+  const liveIndicatorLines = [
+    ['kc_middle', '橙色中轨', '#f2a444'], ['kc_inner_upper', '橙色上轨', '#f2a444'],
+    ['kc_inner_lower', '橙色下轨', '#f2a444'], ['kc_outer_upper', '蓝色上轨', '#539cf6'],
+    ['kc_outer_lower', '蓝色下轨', '#539cf6'], ['dmi_plus', '+DI', '#4fcba0', true],
+    ['dmi_minus', '−DI', '#f28d8d', true], ['adx', 'ADX', '#c2a2ff', true],
+  ];
+
+  function clearLiveChart() {
+    const chart = state.live.chart;
+    if (!chart) return;
+    chart.resize?.disconnect();
+    chart.main.remove();
+    chart.oscillator?.remove();
+    state.live.chart = null;
+  }
+
+  function renderLiveChart(detail) {
+    const panel = document.getElementById('live-chart-panel');
+    const bars = cleanPoints((detail.bars || detail.chart?.candles || []).map(bar =>
+      ({...bar, time: bar.time ?? Number(bar.open_time_ms) / 1000})), true);
+    panel.hidden = !bars.length || !window.LightweightCharts;
+    if (panel.hidden) {
+      clearLiveChart();
+      return;
+    }
+    const priceContainer = document.getElementById('live-price-chart');
+    const oscillatorContainer = document.getElementById('live-oscillator-chart');
+    const legend = document.getElementById('live-chart-legend');
+    const priceFormat = chartPriceFormat(detail);
+    const indicatorData = new Map((detail.indicators || detail.chart?.indicators || []).map(indicator => [indicator.id, indicator.data]));
+    const lines = liveIndicatorLines.map(([id, title, color, isOscillator]) => ({
+      id, title, color, isOscillator,
+      points: cleanPoints(indicatorData.get(id) || bars.map(bar => ({time: bar.time, value: bar.indicators?.[id] ?? bar[id]}))),
+    })).filter(line => line.points.length);
+    const hasOscillator = lines.some(line => line.isOscillator);
+    oscillatorContainer.hidden = !hasOscillator;
+    if (state.live.chart && Boolean(state.live.chart.oscillator) !== hasOscillator) clearLiveChart();
+    if (!state.live.chart) {
+      const mainChart = LightweightCharts.createChart(priceContainer, chartOptions(priceContainer, priceContainer.clientHeight));
+      const candles = mainChart.addCandlestickSeries({
+        upColor: '#12ad8b', downColor: '#e25e70', borderVisible: false, wickUpColor: '#12ad8b', wickDownColor: '#e25e70', priceFormat,
+      });
+      const oscillator = hasOscillator ?
+        LightweightCharts.createChart(oscillatorContainer, chartOptions(oscillatorContainer, oscillatorContainer.clientHeight)) : null;
+      const context = {main: mainChart, candles, oscillator, lines: new Map(), exits: []};
+      if (window.ResizeObserver) {
+        context.resize = new ResizeObserver(() => {
+          mainChart.resize(priceContainer.clientWidth, priceContainer.clientHeight);
+          oscillator?.resize(oscillatorContainer.clientWidth, oscillatorContainer.clientHeight);
+        });
+        context.resize.observe(priceContainer);
+        if (oscillator) context.resize.observe(oscillatorContainer);
+      }
+      const showLegend = event => {
+        const time = typeof event?.time === 'number' ? event.time : context.latest;
+        const labels = [...context.lines.values()].map(line =>
+          `<span><i style="background:${line.color}"></i>${line.title} ${price(line.values.get(time))}</span>`);
+        legend.innerHTML = `<span>${event?.time ? 'K 线' : '最新'} · ${msDate(time * 1000)}</span>${labels.join('')}`;
+      };
+      context.showLegend = showLegend;
+      mainChart.subscribeCrosshairMove(showLegend);
+      oscillator?.subscribeCrosshairMove(showLegend);
+      if (oscillator) {
+        mainChart.timeScale().subscribeVisibleLogicalRangeChange(range => {
+          if (!range || context.syncing) return;
+          context.syncing = true;
+          oscillator.timeScale().setVisibleLogicalRange(range);
+          context.syncing = false;
+        });
+        oscillator.timeScale().subscribeVisibleLogicalRangeChange(range => {
+          if (!range || context.syncing) return;
+          context.syncing = true;
+          mainChart.timeScale().setVisibleLogicalRange(range);
+          context.syncing = false;
+        });
+      }
+      state.live.chart = context;
+    }
+    const context = state.live.chart;
+    const levels = detail.task.position;
+    const signature = JSON.stringify([bars, lines, detail.trades, detail.task.signal, levels?.entry_price, levels?.stop, levels?.target]);
+    if (context.signature === signature) return;
+    const first = !context.signature;
+    context.signature = signature;
+    context.latest = bars.at(-1).time;
+    context.candles.setData(bars);
+    for (const line of lines) {
+      const target = line.isOscillator ? context.oscillator : context.main;
+      let existing = context.lines.get(line.id);
+      if (!existing) {
+        const series = target.addLineSeries({color: line.color, lineWidth: 1, priceLineVisible: false, lastValueVisible: false,
+          ...(line.isOscillator ? {} : {priceFormat})});
+        existing = {...line, series, target};
+        context.lines.set(line.id, existing);
+      }
+      existing.values = new Map(line.points.map(point => [point.time, point.value]));
+      existing.series.setData(bars.map(bar =>
+        existing.values.has(bar.time) ? {time: bar.time, value: existing.values.get(bar.time)} : {time: bar.time}));
+    }
+    for (const [id, line] of context.lines) {
+      if (lines.some(item => item.id === id)) continue;
+      line.target.removeSeries(line.series);
+      context.lines.delete(id);
+    }
+    const barTimes = new Set(bars.map(bar => bar.time));
+    const markers = [];
+    const addMarker = (ms, text, side, forced = false) => {
+      const time = Math.floor((Number(ms) - (forced ? 1 : 0)) / 3600000) * 3600;
+      if (!ms || !barTimes.has(time)) return;
+      const long = liveSide(side) === '做多';
+      markers.push({time, text, position: long ? 'belowBar' : 'aboveBar',
+        color: forced ? '#539cf6' : long ? '#12ad8b' : '#e25e70', shape: forced ? 'circle' : long ? 'arrowUp' : 'arrowDown'});
+    };
+    addMarker(detail.task.signal?.close_ms, '信号', detail.task.signal?.side, true);
+    for (const trade of detail.trades || []) {
+      addMarker(trade.entry_time_ms, liveSide(trade.side), trade.side);
+      addMarker(trade.exit_time_ms, '平仓', liveSide(trade.side) === '做多' ? 'short' : 'long');
+    }
+    context.candles.setMarkers(markers.sort((a, b) => a.time - b.time));
+    for (const line of context.exits) context.candles.removePriceLine(line);
+    context.exits = [['入场', levels?.entry_price, '#539cf6'], ['止损', levels?.stop, '#e25e70'], ['止盈', levels?.target, '#12ad8b']]
+      .filter(([, value]) => finite(value)).map(([title, value, color]) =>
+        context.candles.createPriceLine({price: Number(value), title, color, lineWidth: 1, lineStyle: 2, axisLabelVisible: true}));
+    if (first) context.main.timeScale().fitContent();
+    context.showLegend();
+  }
+
+  const liveFields = {
+    margin: ['每笔保证金 · USDT', 'min="0.01" step="any"', ''],
+    leverage: ['杠杆 · 倍', 'min="1" max="5" step="1"', '1–5'],
+    slippage_bps: ['最大允许滑点 · 基点', 'min="0" step="any"', '10 基点 = 0.10%'],
+    max_loss: ['单笔计划亏损上限 · USDT', 'min="0.01" step="any"', ''],
+    signal_ttl_seconds: ['信号有效期 · 秒', 'min="1" max="3600" step="1"', '从关键 K 线确认起算'],
+    max_notional: ['账户总敞口上限 · USDT', 'min="0.01" step="any"', '所有实盘任务共用'],
+    daily_loss: ['账户单日亏损上限 · USDT', 'min="0.01" step="any"', '达到上限后暂停新开仓'],
+  };
+  const liveTaskFields = ['margin', 'leverage', 'slippage_bps', 'max_loss', 'signal_ttl_seconds'];
+
+  function openLiveConfig(kind, task = null) {
+    if (liveDialog.open) return;
+    const limits = state.live.overview?.limits || {};
+    const source = kind === 'deploy' ? task : state.tasks.find(item => item.id === task?.source_task_id);
+    const strategy = taskStrategy(source);
+    const config = {kind, task, environment: state.liveEnvironment,
+      fields: kind === 'limits' ? ['max_notional', 'daily_loss'] : liveTaskFields, busy: false};
+    state.liveConfig = config;
+    document.getElementById('live-config-environment-field').hidden = kind !== 'deploy';
+    liveConfigEnvironment.value = config.environment;
+    document.getElementById('live-config-heading').textContent = {
+      deploy: '从模拟任务部署到实盘', edit: '调整实盘任务资金参数', limits: '子账户风控',
+    }[kind];
+    document.getElementById('live-config-summary').textContent = kind === 'limits' ? liveEnvironment() :
+      `${task.name} · ${task.symbol} · ${task.interval}${strategy.id === KELTNER_DMI_STRATEGY && strategy.params ? ` · v${strategy.version} · ${codeRuleSummary(strategy)}` : ''}`;
+    const values = kind === 'limits' ? limits : kind === 'edit' ? task.config || {} : {};
+    document.getElementById('live-config-fields').innerHTML = config.fields.map(name => {
+      const [label, bounds, hint] = liveFields[name];
+      return `<label class="field"><span>${label}</span><input name="${name}" type="number" ${bounds} value="${esc(values[name])}" required>
+        ${hint ? `<small>${hint}</small>` : ''}</label>`;
+    }).join('');
+    document.getElementById('live-config-error').hidden = true;
+    updateLiveConfigNote();
+    document.getElementById('live-config-save').textContent = kind === 'deploy' ? '创建待启动任务' : '保存';
+    liveDialog.showModal();
+  }
+
+  function updateLiveConfigNote() {
+    const config = state.liveConfig;
+    if (!config) return;
+    const values = new FormData(liveForm);
+    const amount = Number(values.get('margin')) * Number(values.get('leverage'));
+    const preview = amount > 0 ? `预计名义仓位 ${number(amount)} USDT。` : '';
+    const note = {
+      deploy: '保存策略快照和实盘参数。创建后可在实盘面板核对账户和风控限额，再启动。',
+      edit: '保证金和杠杆从后续开仓开始应用。',
+      limits: '账户级限额适用于该子账户的所有实盘任务。',
+    }[config.kind];
+    document.getElementById('live-config-note').textContent = `${preview}${note}`;
+  }
+
+  async function saveLiveConfig(event) {
+    event.preventDefault();
+    const config = state.liveConfig;
+    if (!config || config.busy) return;
+    const input = new FormData(liveForm);
+    const body = Object.fromEntries(config.fields.map(name => [name, Number(input.get(name))]));
+    const errorNode = document.getElementById('live-config-error');
+    const existing = config.kind === 'edit';
+    const environment = config.kind === 'deploy' ? liveConfigEnvironment.value : config.environment;
+    const path = config.kind === 'limits' ? '/limits' : existing ?
+      `/tasks/${encodeURIComponent(config.task.id)}` : '/tasks';
+    if (config.kind === 'deploy') body.source_task_id = config.task.id;
+    config.busy = true;
+    errorNode.hidden = true;
+    for (const element of liveForm.elements) element.disabled = true;
+    try {
+      if (config.kind === 'deploy') {
+        const overview = await liveApi('', undefined, environment);
+        if (overview.environment !== environment) {
+          throw new Error('后台返回的执行环境与部署选择不符，请刷新或重启服务。');
+        }
+      }
+      const result = await liveApi(path, {method: existing ? 'PATCH' : 'POST', body: JSON.stringify(body)}, environment);
+      liveDialog.close();
+      if (config.kind === 'deploy') {
+        switchLiveEnvironment(environment, result.task?.id || result.id || null);
+      } else if (state.liveEnvironment === environment) {
+        loadLive(true);
+      }
+      notify(config.kind === 'deploy' ? '已创建实盘任务草稿。' : '配置已更新。');
+    } catch (error) {
+      errorNode.textContent = error.message;
+      errorNode.hidden = false;
+    } finally {
+      config.busy = false;
+      for (const element of liveForm.elements) element.disabled = false;
+    }
+  }
+
+  async function submitLiveAction(action, id = null) {
+    const live = state.live;
+    const environment = state.liveEnvironment;
+    if (live.action || live.overview?.environment !== environment) return;
+    const liveTask = live.overview?.tasks?.find(task => task.id === id);
+    const production = live.overview?.environment === 'production';
+    if (action === 'start' && production && !window.confirm(`在币安正式环境启动「${liveTask?.name || id}」？启动后，符合条件的实时信号会提交真实委托。`)) return;
+    if (action === 'resume' && id && production && !window.confirm(`恢复「${liveTask?.name || id}」的自动管理？对账成功后会按策略提交真实委托。`)) return;
+    if (action === 'resume' && !id && production && !window.confirm('恢复币安正式环境的账户开仓？')) return;
+    if (action === 'takeover' && !window.confirm('接管后暂停该合约自动开仓，你可以在币安管理现有仓位和止盈止损。确认接管？')) return;
+    const path = id ? `/tasks/${encodeURIComponent(id)}/${action}` : `/${action}`;
+    const refresh = () => state.liveEnvironment === environment && loadLive(true);
+    live.action = true;
+    renderLive();
+    try {
+      await liveApi(path, {method: 'POST', body: '{}'}, environment);
+      await refresh();
+      notify('操作已提交，请核对任务状态。');
+    } catch (error) {
+      notify(error.message, true);
+      await refresh();
+    } finally {
+      live.action = false;
+      renderLive();
+    }
+  }
+
+  liveForm.addEventListener('submit', saveLiveConfig);
+  liveForm.addEventListener('input', updateLiveConfigNote);
+  liveDialog.addEventListener('cancel', event => {
+    if (state.liveConfig?.busy) event.preventDefault();
+  });
+  liveDialog.addEventListener('close', () => { state.liveConfig = null; });
 
   function beginWizard({strategyId, task = null, edit = false} = {}) {
     const config = task?.config || {};
@@ -1024,19 +1798,30 @@
     renameInput.select();
   }
 
+  function wecomConfigured(environment) {
+    return environment ? liveSessions[environment].overview?.notifications?.wecom_configured === true : state.wecomConfigured;
+  }
+
   function updateWecomDialog() {
     const busy = Boolean(state.wecomOperation);
-    wecom.status.textContent = state.wecomConfigured ? '机器人地址已保存。粘贴新地址可替换。' : '尚未配置机器人地址。';
+    const environment = state.wecomEnvironment;
+    const configured = wecomConfigured(environment);
+    const available = !environment || Boolean(liveSessions[environment].overview);
+    wecom.status.textContent = !available ? '正在读取本环境的机器人配置。' : configured
+      ? '机器人地址已保存。粘贴新地址可替换。' : '尚未配置机器人地址。';
     wecom.close.disabled = busy;
-    wecom.input.disabled = busy;
-    wecom.save.disabled = busy;
-    wecom.test.disabled = busy || !state.wecomConfigured;
+    wecom.input.disabled = busy || !available;
+    wecom.save.disabled = busy || !available;
+    wecom.test.disabled = busy || !configured;
     wecom.save.textContent = state.wecomOperation === 'save' ? '正在保存…' : '保存地址';
     wecom.test.textContent = state.wecomOperation === 'test' ? '正在发送…' : '发送测试消息';
   }
 
   function openWecomSettings() {
     if (wecom.dialog.open) return;
+    state.wecomEnvironment = state.view === 'live' ? state.liveEnvironment : null;
+    document.getElementById('wecom-heading').textContent =
+      `${state.wecomEnvironment ? liveEnvironments[state.wecomEnvironment] : '模拟交易'} · 企微机器人`;
     wecom.input.value = '';
     wecom.error.hidden = wecom.info.hidden = true;
     updateWecomDialog();
@@ -1045,7 +1830,8 @@
   }
 
   async function submitWecom(operation) {
-    if (state.wecomOperation || (operation === 'test' && !state.wecomConfigured)) return;
+    const environment = state.wecomEnvironment;
+    if (state.wecomOperation || (operation === 'test' && !wecomConfigured(environment))) return;
     const saving = operation === 'save';
     const webhook = saving ? wecom.input.value.trim() : '';
     if (saving && !webhook) {
@@ -1058,16 +1844,24 @@
     wecom.error.hidden = wecom.info.hidden = true;
     updateWecomDialog();
     try {
-      const result = await api(saving ? '/api/notifications/wecom' : '/api/notifications/wecom/test', {
-        method: 'POST', body: JSON.stringify(saving ? {webhook} : {}),
-      });
+      const path = saving ? '/notifications/wecom' : '/notifications/wecom/test';
+      const options = {method: 'POST', body: JSON.stringify(saving ? {webhook} : {})};
+      const result = await (environment ? liveApi(path, options, environment) : api(`/api${path}`, options));
       if (saving) {
         if (result.wecom_configured !== true) throw new Error('Robot not configured');
-        state.wecomRevision++;
-        state.wecomConfigured = true;
+        if (environment) {
+          const live = liveSessions[environment];
+          live.request++;
+          live.loading = false;
+          live.overview.notifications = {...live.overview.notifications, wecom_configured: true};
+          if (state.liveEnvironment === environment) loadLive(true);
+        } else {
+          state.wecomRevision++;
+          state.wecomConfigured = true;
+          if (state.view === 'task' && state.detail) renderTab();
+        }
         wecom.input.value = '';
         wecom.info.textContent = '机器人地址已保存。';
-        if (state.view === 'task' && state.detail) renderTab();
       } else {
         if (result.sent !== true) throw new Error('Test not sent');
         wecom.info.textContent = '测试消息已发送。';
@@ -1177,6 +1971,110 @@
     if (renameSave.disabled) event.preventDefault();
   });
 
+  function openFolderDialog(mode, id) {
+    const environment = state.view === 'live' ? state.liveEnvironment : null;
+    const listing = environment ? state.live.overview : state;
+    if (!Array.isArray(listing?.folders) || folderDialog.open) return;
+    const folder = listing.folders.find(item => item.id === id);
+    const task = listing.tasks.find(item => item.id === id);
+    const moving = mode === 'move';
+    if ((mode === 'edit' && !folder) || (moving && !task)) return;
+    state.folderEdit = {mode, id, environment};
+    const title = moving ? '移动到文件夹' : mode === 'edit' ? '编辑文件夹' : '新建文件夹';
+    document.getElementById('task-folder-heading').textContent = environment
+      ? `${title} · ${liveEnvironments[environment]}` : title;
+    document.getElementById('task-folder-name-field').hidden = moving;
+    document.getElementById('task-folder-target-field').hidden = !moving;
+    folderName.value = folder?.name || '';
+    folderName.required = !moving;
+    folderDelete.hidden = mode !== 'edit';
+    folderError.hidden = true;
+    if (moving) {
+      const options = [['', '未归类'], ...listing.folders.map(item => [item.id, item.name])];
+      folderTarget.innerHTML = selectedOptions(options, task.folder_id || '');
+    }
+    folderSave.textContent = moving ? '移动' : '保存';
+    folderDialog.showModal();
+    (moving ? folderTarget : folderName).focus();
+  }
+
+  async function saveFolder(remove = false) {
+    if (folderSave.disabled || !state.folderEdit) return;
+    const {mode, id, environment} = state.folderEdit;
+    const name = folderName.value.trim();
+    const target = folderTarget.value || null;
+    const path = '/task-folders' + (id ? `/${encodeURIComponent(id)}` : '');
+    const request = (endpoint, options) => environment
+      ? liveApi(endpoint, options, environment) : api(`/api${endpoint}`, options);
+    if (mode !== 'move' && !remove && !name) {
+      folderError.textContent = '请输入文件夹名称。';
+      folderError.hidden = false;
+      folderName.focus();
+      return;
+    }
+    folderError.hidden = true;
+    folderSave.disabled = folderDelete.disabled = folderCancel.disabled = folderName.disabled = folderTarget.disabled = true;
+    try {
+      let message, update;
+      if (mode === 'move') {
+        const result = await request(`/tasks/${encodeURIComponent(id)}/folder`, {
+          method: 'POST', body: JSON.stringify({folder_id: target}),
+        });
+        update = listing => {
+          listing.tasks = listing.tasks.map(task => task.id === id ? {...task, folder_id: result.folder_id} : task);
+        };
+        if (result.folder_id) setFolderCollapsed(result.folder_id, false, environment);
+        message = result.folder_id ? '任务已移入文件夹。' : '任务已移到未归类。';
+      } else if (remove) {
+        await request(path, {method: 'DELETE'});
+        update = listing => {
+          listing.folders = listing.folders.filter(folder => folder.id !== id);
+          listing.tasks = listing.tasks.map(task => task.folder_id === id ? {...task, folder_id: null} : task);
+        };
+        setFolderCollapsed(id, false, environment);
+        message = '文件夹已删除，里面的任务已移到未归类。';
+      } else {
+        const {folder} = await request(path, {method: id ? 'PUT' : 'POST', body: JSON.stringify({name})});
+        update = listing => {
+          listing.folders = id ? listing.folders.map(item => item.id === id ? folder : item) : [...listing.folders, folder];
+        };
+        message = id ? '文件夹已改名。' : '文件夹已创建。';
+      }
+      if (environment) {
+        const live = liveSessions[environment];
+        live.request++;
+        live.loading = false;
+        update(live.overview);
+        if (environment === state.liveEnvironment) loadLive(true);
+      } else {
+        state.taskListRevision++;
+        update(state);
+        refreshTaskList();
+      }
+      folderDialog.close();
+      renderSidebar();
+      notify(message);
+    } catch (error) {
+      folderError.textContent = error.message;
+      folderError.hidden = false;
+    } finally {
+      folderSave.disabled = folderDelete.disabled = folderCancel.disabled = folderName.disabled = folderTarget.disabled = false;
+      if (folderDialog.open) (mode === 'move' ? folderTarget : folderName).focus();
+    }
+  }
+
+  document.getElementById('task-folder-form').addEventListener('submit', event => {
+    event.preventDefault();
+    saveFolder();
+  });
+  folderCancel.addEventListener('click', () => folderDialog.close());
+  folderDelete.addEventListener('click', () => {
+    if (window.confirm('删除这个文件夹？其中的任务会移到「未归类」。')) saveFolder(true);
+  });
+  folderDialog.addEventListener('cancel', event => {
+    if (folderSave.disabled) event.preventDefault();
+  });
+
   async function deleteTask() {
     if (state.actionBusy || !canDeleteTask(state.detail)) return;
     const task = state.detail.task, id = task.id;
@@ -1250,12 +2148,50 @@
       case 'theme': {
         const dark = chartTheme().dark; document.documentElement.dataset.theme = dark ? 'light' : 'dark';
         if (state.view === 'task' && state.detail) { const range = state.charts?.chart.timeScale().getVisibleLogicalRange(); taskShell(); updateTaskView(); if (range && state.charts) state.charts.chart.timeScale().setVisibleLogicalRange(range); }
+        if (state.view === 'live') { clearLiveChart(); renderLive(); }
         break;
       }
-      case 'refresh': bootstrap(!state.bootstrap).then(ok => { if (ok && state.view === 'task' && state.taskId) loadTask(true); }); break;
+      case 'refresh':
+        if (state.view === 'live') loadLive(true);
+        else bootstrap(!state.bootstrap).then(ok => { if (ok && state.view === 'task' && state.taskId) loadTask(true); });
+        break;
       case 'new-task': if (state.bootstrap) beginWizard(); else notify('请先连接后台。', true); break;
+      case 'new-folder': openFolderDialog('create'); break;
+      case 'edit-folder': openFolderDialog('edit', button.dataset.folderId); break;
+      case 'move-task-folder': openFolderDialog('move', state.taskId); break;
+      case 'live-move-folder': openFolderDialog('move', button.dataset.liveId); break;
+      case 'toggle-folder':
+        setFolderCollapsed(button.dataset.folderId, button.getAttribute('aria-expanded') === 'true');
+        renderSidebar();
+        break;
       case 'rename-task': openTaskRename(); break;
       case 'wecom-settings': openWecomSettings(); break;
+      case 'live-open': if (state.view !== 'live') openLive(); break;
+      case 'paper-open': {
+        if (state.view !== 'live') break;
+        const taskId = state.tasks.find(task => task.id === state.taskId)?.id || state.tasks[0]?.id;
+        if (taskId) openTask(taskId);
+        else { leaveTaskView('task'); renderSidebar(); renderEmpty(); }
+        break;
+      }
+      case 'live-environment': switchLiveEnvironment(button.dataset.environment); break;
+      case 'live-deploy': if (eligibleLiveSource(state.detail?.task)) openLiveConfig('deploy', state.detail.task); break;
+      case 'live-select': openLive(button.dataset.liveId); break;
+      case 'live-source': openTask(button.dataset.liveId); break;
+      case 'live-edit': {
+        const task = state.live.overview?.tasks?.find(item => item.id === button.dataset.liveId);
+        if (task) openLiveConfig('edit', task);
+        break;
+      }
+      case 'live-limits': openLiveConfig('limits'); break;
+      case 'live-connection': openLiveConnection(); break;
+      case 'live-config-cancel': if (!state.liveConfig?.busy) liveDialog.close(); break;
+      case 'live-start':
+      case 'live-pause':
+      case 'live-resume':
+      case 'live-takeover': submitLiveAction(action.slice(5), button.dataset.liveId); break;
+      case 'live-pause-all': submitLiveAction('pause'); break;
+      case 'live-resume-all': submitLiveAction('resume'); break;
       case 'retry-task': loadTask(true); break;
       case 'library': renderLibrary(); break;
       case 'new-strategy': beginEditor(); break;
@@ -1276,7 +2212,12 @@
 
   function formInput(event, isChange = false) {
     const element = event.target;
-    if (element.id === 'task-search') { state.search = element.value; renderSidebar(); return; }
+    if (element.id === 'task-search') {
+      if (state.view === 'live') state.live.search = element.value;
+      else state.search = element.value;
+      renderSidebar();
+      return;
+    }
     if (element.hasAttribute('data-wizard')) {
       const key = element.dataset.wizard;
       if (key.startsWith('account.')) { const field = key.slice(8); state.wizard.account[field] = field === 'sizing' ? element.value : element.value === '' ? '' : Number(element.value); }
@@ -1342,14 +2283,15 @@
   document.addEventListener('input', event => formInput(event));
   document.addEventListener('change', event => formInput(event, true));
   document.addEventListener('keydown', event => { const row = event.target.closest('.trade-row'); if (row && ['Enter', ' '].includes(event.key)) { event.preventDefault(); focusTrade(row.dataset.tradeId); } });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadTask(true); refreshTaskList(); } });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadTask(true); loadLive(true); refreshTaskList(); } });
   window.addEventListener('resize', () => { const container = document.getElementById('equity-chart'); if (container && state.charts?.equityChart) state.charts.equityChart.resize(container.clientWidth, 190); scheduleOverlay(); });
 
-  let lastTaskPoll = 0, lastListPoll = 0;
+  let lastTaskPoll = 0, lastListPoll = 0, lastLivePoll = 0;
   setInterval(() => {
     const now = Date.now(), slow = document.hidden;
     if (now - lastTaskPoll >= (slow ? 10000 : 1000)) { lastTaskPoll = now; loadTask(); }
     if (state.bootstrap && now - lastListPoll >= (slow ? 15000 : 3000)) { lastListPoll = now; refreshTaskList(); }
+    if (state.view === 'live' && now - lastLivePoll >= (slow ? 15000 : 4000)) { lastLivePoll = now; loadLive(); }
   }, 1000);
   bootstrap(true);
 })();

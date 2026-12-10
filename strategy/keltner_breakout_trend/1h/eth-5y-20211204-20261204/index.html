@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>ETH 顺势回测</title>
+  <style>
+    body { margin: 0; display: flex; min-height: 100vh; flex-direction: column;
+      font: 15px/1.5 system-ui, sans-serif; background: Canvas; color: CanvasText; }
+    nav { display: flex; flex-wrap: wrap; gap: .7rem 1rem; padding: .7rem 1rem;
+      border-bottom: 1px solid color-mix(in srgb, CanvasText 20%, Canvas); }
+    a { color: LinkText; text-underline-offset: .18em; }
+    a:focus-visible { outline: 2px solid currentColor; outline-offset: .2em; }
+    iframe { display: block; width: 100%; flex: 1; min-height: 80vh; border: 0; }
+  </style>
+</head>
+<body>
+  <nav aria-label="四组逐笔交易及下载">
+    <a href="comparison.html" target="_blank">对照报告</a>
+    <a href="cases/A/results/review/review.html" target="_blank">A · 基础趋势突破</a> <a href="cases/B/results/review/review.html" target="_blank">B · 突破 + ADX</a> <a href="cases/C/results/review/review.html" target="_blank">C · 突破 + 相对成交额</a> <a href="cases/D/results/review/review.html" target="_blank">D · 突破 + ADX + 相对成交额</a>
+    <a href="trade-ledger-all.csv" download>逐笔明细 CSV</a>
+  </nav>
+  <iframe src="comparison.html" title="四组回测对照"></iframe>
+</body>
+</html>

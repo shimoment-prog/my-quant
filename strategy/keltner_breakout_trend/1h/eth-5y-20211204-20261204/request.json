@@ -1,0 +1,54 @@
+{
+  "symbol": "ETHUSDT",
+  "market": "Binance USD-M perpetual",
+  "interval": "1h",
+  "timezone": "Asia/Shanghai",
+  "start": "2021-12-04T00:00:00+00:00",
+  "end": "2026-12-04T00:00:00+00:00",
+  "warmup_start": "2021-11-03T00:00:00+00:00",
+  "warmup_bars": 744,
+  "account": {
+    "initial_capital": 10000,
+    "fixed_margin": 400,
+    "leverage": 10,
+    "fee_percent": 0.05,
+    "slippage_bps": 2
+  },
+  "filters": {
+    "tick_size": 0.01,
+    "qty_step": 0.001,
+    "min_qty": 0.001,
+    "min_notional": 20,
+    "max_qty": 2000
+  },
+  "quantity_unit": "ETH",
+  "strategy_name": "肯特纳突破顺势",
+  "strategy_version": "1.0.0",
+  "parameters": {
+    "higher_ema_length": 50,
+    "keltner_ema_length": 20,
+    "keltner_atr_length": 20,
+    "keltner_atr_multiplier": 2,
+    "stop_atr_length": 14,
+    "stop_atr_multiplier": 2,
+    "adx_length": 14,
+    "minimum_adx": 20,
+    "relative_volume_length": 20,
+    "relative_volume_minimum": 1.2
+  },
+  "variants": {
+    "A": "基础策略",
+    "B": "基础策略 + ADX14 ≥ 20",
+    "C": "基础策略 + 相对成交额 ≥ 1.2",
+    "D": "基础策略 + ADX14 ≥ 20 + 相对成交额 ≥ 1.2"
+  },
+  "validation_start": "2024-12-04T00:00:00+00:00",
+  "execution": {
+    "entry": "用已确认的最近4小时EMA50方向加1小时肯特纳外轨交叉。信号收盘后，下一个小时开盘成交。",
+    "stop": "实际成交价和信号K的2倍ATR14确定初始止损。止损跳空优先按开盘价撮合。",
+    "exit": "1小时收盘越过中轨后，按下一根开盘价退出。随后在当前K收盘可确认新信号。",
+    "costs": "开平仓均计单边0.05%手续费及单边2基点不利滑点，并按价格步长作不利取整。",
+    "end": "结束边界排他。期末未平仓以最后收盘价估值。"
+  },
+  "filters_snapshot": "data/market-filters.json"
+}

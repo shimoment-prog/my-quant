@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the local paper-trading web application (public Binance data only)."""
+"""Run the local trading web application."""
 from __future__ import annotations
 
 import argparse
@@ -9,6 +9,7 @@ import json
 import signal
 import threading
 import urllib.parse
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -26,7 +27,10 @@ REPOSITORY = ROOT.parents[1]
 VERSION = "0.2.0"
 
 
-def handler_for(manager, port):
+def handler_for(manager, port, live_service=None, *, alternate_live_service=None):
+    live_services = {service.environment: service for service in (live_service, alternate_live_service)
+                     if service is not None}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -47,7 +51,7 @@ def handler_for(manager, port):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "same-origin")
             self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                             "connect-src 'self'; img-src 'self' data:; frame-ancestors 'self'; base-uri 'self'")
+                             "connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
             for key, value in (headers or {}).items():
                 self.send_header(key, value)
             self.end_headers()
@@ -88,18 +92,22 @@ def handler_for(manager, port):
 
         def _dispatch(self):
             self._check_origin()
-            path = urllib.parse.urlsplit(self.path).path
+            url = urllib.parse.urlsplit(self.path)
+            path = url.path
             parts = path.strip("/").split("/")
+            if parts[:2] == ["api", "live"]:
+                query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
+                return self._dispatch_live(parts[2:], query)
             if self.command == "GET":
                 if path == "/api/bootstrap":
                     return self._send({"app": {"name": "模拟交易", "version": VERSION,
                         "execution_note": "公开成交价驱动模拟；收盘信号后等待后续价格成交；断线或暂停后回放历史成交补算账户；未计资金费、标记价及强平。"},
                         "intervals": list(INTERVAL_MS), "strategies": manager.strategies(),
-                        "tasks": manager.list_tasks(), "market": manager.market,
+                        **manager.task_sidebar(), "market": manager.market,
                         "notifications": manager.notification_settings(),
                         "defaults": {"account": DEFAULT_ACCOUNT}})
                 if path == "/api/tasks":
-                    return self._send({"tasks": manager.list_tasks()})
+                    return self._send(manager.task_sidebar())
                 if path == "/api/market":
                     return self._send(manager.market)
                 if path == "/api/health":
@@ -138,6 +146,8 @@ def handler_for(manager, port):
                 body = self._body()
                 if path == "/api/tasks":
                     return self._send(manager.create(body), 201)
+                if path == "/api/task-folders":
+                    return self._send(manager.save_task_folder(body.get("name")), 201)
                 if path == "/api/strategies":
                     return self._send(manager.save_strategy(body), 201)
                 if path == "/api/notifications/wecom":
@@ -152,6 +162,10 @@ def handler_for(manager, port):
                         return self._send(manager.action(parts[2], body.get("action")))
                     if parts[3] == "rename":
                         return self._send(manager.rename(parts[2], body.get("name")))
+                    if parts[3] == "folder":
+                        if "folder_id" not in body:
+                            raise ValueError("请选择文件夹或移至未分组")
+                        return self._send(manager.move_task_to_folder(parts[2], body["folder_id"]))
                     if parts[3] == "notifications":
                         return self._send(manager.set_task_notifications(parts[2], body.get("enabled")))
                     if parts[3] == "copy":
@@ -161,10 +175,92 @@ def handler_for(manager, port):
             elif self.command == "PUT":
                 if len(parts) == 3 and parts[:2] == ["api", "tasks"]:
                     return self._send(manager.update(parts[2], self._body()))
+                if len(parts) == 3 and parts[:2] == ["api", "task-folders"]:
+                    return self._send(manager.save_task_folder(self._body().get("name"), parts[2]))
             elif self.command == "DELETE":
+                if len(parts) == 3 and parts[:2] == ["api", "task-folders"]:
+                    return self._send(manager.delete_task_folder(parts[2]))
                 if len(parts) == 3 and parts[:2] == ["api", "tasks"]:
                     manager.delete(parts[2])
                     return self._send({"deleted": True})
+            self._send({"error": "接口或资源不存在"}, 404)
+
+        def _live_snapshot(self, snapshot):
+            if alternate_live_service is None:
+                return snapshot
+            environment = snapshot["environment"]
+            snapshot["api_connections"] = {
+                name: snapshot["api_connection"] if name == environment else service.connection_status()
+                for name, service in live_services.items()
+            }
+            return snapshot
+
+        def _dispatch_live(self, parts, query):
+            if live_service is None:
+                return self._send({"error": "实盘服务不可用"}, 503)
+            requested = query.get("environment")
+            if requested is not None and (len(requested) != 1 or requested[0] not in ("demo", "production")):
+                raise ValueError("请选择合约测试或正式子账户")
+            environment = requested[0] if requested else live_service.environment
+            connection = self.command == "POST" and parts in (["connection"], ["connection", "check"])
+            if connection:
+                if self.headers.get("Origin") != "http://" + self.headers["Host"]:
+                    raise PermissionError("请在本机实盘交易页面配置 API")
+                body = self._body()
+                if "environment" in body:
+                    chosen = body["environment"]
+                    if chosen not in ("demo", "production"):
+                        raise ValueError("请选择合约测试或正式子账户")
+                    if requested and chosen != environment:
+                        raise ValueError("URL 与请求内容指定的交易环境不一致")
+                    environment = chosen
+            service = live_services.get(environment)
+            if service is None and connection and requested is None and alternate_live_service is None:
+                # Standalone handlers have always supported read-only checks for the alternate environment.
+                service = live_service
+            if service is None:
+                return self._send({"error": "此交易环境的服务不可用"}, 503)
+            if connection:
+                return self._send(service.api_connection(body, save=len(parts) == 1))
+            if self.command == "GET":
+                if not parts:
+                    return self._send(self._live_snapshot(service.snapshot()))
+                if parts == ["heartbeat"]:
+                    return self._send(service.heartbeat())
+                if len(parts) == 2 and parts[0] == "tasks":
+                    return self._send(service.detail(parts[1]))
+            elif self.command == "POST":
+                if parts == ["notifications", "wecom"]:
+                    return self._send(service.configure_wecom(self._body().get("webhook")))
+                if parts == ["notifications", "wecom", "test"]:
+                    self._body()
+                    return self._send(service.test_wecom())
+                if parts == ["tasks"]:
+                    return self._send(service.create(self._body()), 201)
+                if parts == ["task-folders"]:
+                    return self._send(service.save_task_folder(self._body().get("name")), 201)
+                if parts == ["limits"]:
+                    return self._send(service.set_limits(self._body()))
+                if len(parts) == 1 and parts[0] in {"pause", "resume"}:
+                    if self.headers.get("Content-Length", "0") != "0":
+                        self._body()
+                    return self._send(self._live_snapshot(service.account_action(parts[0])))
+                if len(parts) == 3 and parts[0] == "tasks":
+                    if parts[2] == "folder":
+                        body = self._body()
+                        if "folder_id" not in body:
+                            raise ValueError("请选择文件夹或移至未分组")
+                        return self._send(service.move_task_to_folder(parts[1], body["folder_id"]))
+                    if parts[2] in {"start", "pause", "takeover", "resume"}:
+                        if self.headers.get("Content-Length", "0") != "0":
+                            self._body()
+                        return self._send(service.task_action(parts[1], parts[2]))
+            elif self.command == "PATCH" and len(parts) == 2 and parts[0] == "tasks":
+                return self._send(service.configure(parts[1], self._body()))
+            elif self.command == "PUT" and len(parts) == 2 and parts[0] == "task-folders":
+                return self._send(service.save_task_folder(self._body().get("name"), parts[1]))
+            elif self.command == "DELETE" and len(parts) == 2 and parts[0] == "task-folders":
+                return self._send(service.delete_task_folder(parts[1]))
             self._send({"error": "接口或资源不存在"}, 404)
 
         def do_GET(self):
@@ -174,6 +270,9 @@ def handler_for(manager, port):
             self._run()
 
         def do_PUT(self):
+            self._run()
+
+        def do_PATCH(self):
             self._run()
 
         def do_DELETE(self):
@@ -202,30 +301,45 @@ def main():
     if not 1024 <= args.port <= 65535:
         parser.error("port must be between 1024 and 65535")
     args.runtime.mkdir(parents=True, exist_ok=True)
-    # Prevent a second process from trading the same simulated accounts.
+    # Prevent multiple workers from using the same runtime.
     import fcntl
-    lock_file = (args.runtime / "server.lock").open("a+")
-    try:
-        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        parser.error("此runtime目录已有后台运行，请使用原服务或指定另一runtime目录")
-    store = Store(args.runtime / "paper.sqlite3")
-    manager = Manager(store)
-    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), handler_for(manager, args.port))
-    httpd.daemon_threads = True
-    def stop(_signal, _frame):
-        threading.Thread(target=httpd.shutdown, daemon=True).start()
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGINT, stop)
-    print("模拟交易网页：http://127.0.0.1:%d" % args.port, flush=True)
-    print("数据目录：%s；仅模拟，不接入交易账户。" % args.runtime.resolve(), flush=True)
-    try:
+
+    if __package__:
+        from .backend.live import LiveService
+    else:
+        from backend.live import LiveService
+
+    with ExitStack() as resources:
+        lock_file = resources.enter_context((args.runtime / "server.lock").open("a+"))
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("此runtime目录已有后台运行，请使用原服务或指定另一runtime目录")
+        store = Store(args.runtime / "paper.sqlite3")
+        resources.callback(store.close)
+        manager = Manager(store)
+        resources.callback(manager.shutdown)
+        live_service = LiveService(args.runtime, manager)
+        resources.callback(live_service.close)
+        alternate_environment = "production" if live_service.environment == "demo" else "demo"
+        alternate_service = LiveService(args.runtime, manager, environment=alternate_environment)
+        resources.callback(alternate_service.close)
+        httpd = resources.enter_context(
+            ThreadingHTTPServer(("127.0.0.1", args.port),
+                                handler_for(manager, args.port, live_service, alternate_live_service=alternate_service))
+        )
+        httpd.daemon_threads = True
+
+        def stop(_signal, _frame):
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        live_service.start()
+        alternate_service.start()
+        print("交易工作台：http://127.0.0.1:%d" % args.port, flush=True)
+        print("数据目录：%s" % args.runtime.resolve(), flush=True)
         httpd.serve_forever(poll_interval=.5)
-    finally:
-        httpd.server_close()
-        manager.shutdown()
-        store.close()
-        lock_file.close()
 
 
 if __name__ == "__main__":

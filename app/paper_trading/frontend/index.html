@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>模拟交易 · 策略验证工作台</title>
+  <title>交易工作台</title>
   <link rel="stylesheet" href="/assets/styles.css">
   <script src="/vendor/lightweight-charts.js" defer></script>
   <script src="/assets/app.js" defer></script>
@@ -12,19 +12,24 @@
 <body>
   <div class="app-shell">
     <header class="app-header">
-      <a class="brand" href="/" aria-label="模拟交易首页"><span class="brand-mark">P</span><span>模拟交易<small>策略验证工作台</small></span></a>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">P</span><span>交易工作台</span></div>
+      <nav class="mode-switch" aria-label="交易工作区">
+        <button id="paper-nav" class="button" type="button" data-action="paper-open" aria-pressed="true">模拟交易</button>
+        <button id="live-nav" class="button" type="button" data-action="live-open" aria-pressed="false">实盘交易</button>
+      </nav>
       <div class="header-actions"><span id="server-state" class="connection-label">正在连接后台…</span><button class="button" type="button" data-action="wecom-settings">企微机器人</button><button class="button icon-button" type="button" data-action="theme" aria-label="切换明暗主题" title="切换明暗主题">◐</button><button class="button" type="button" data-action="refresh">刷新</button></div>
     </header>
     <div class="workspace">
       <aside class="sidebar" aria-label="任务与策略导航">
-        <div class="sidebar-heading"><span>我的任务 <span id="task-count" class="muted">0</span></span><button class="button button-primary button-small" type="button" data-action="new-task">＋ 新建</button></div>
+        <div class="sidebar-heading"><span><span id="sidebar-title">我的任务</span> <span id="task-count" class="muted">0</span></span><button id="new-task" class="button button-primary button-small" type="button" data-action="new-task">＋ 新建</button></div>
         <label class="sr-only" for="task-search">搜索任务</label><input class="search-input" id="task-search" type="search" placeholder="搜索任务、币种…" autocomplete="off">
+        <button id="new-folder" class="button button-small new-folder" type="button" data-action="new-folder" hidden>＋ 新建文件夹</button>
         <nav id="task-list" class="task-list" aria-label="模拟任务"><p class="sidebar-empty">正在加载任务…</p></nav>
-        <div class="sidebar-footer"><button id="library-nav" class="button wide-button" type="button" data-action="library">策略库</button><span>每个任务拥有独立账户</span><span>Binance · USDT 永续</span></div>
+        <div class="sidebar-footer"><button id="library-nav" class="button wide-button" type="button" data-action="library">策略库</button><span id="sidebar-account-note">每个任务拥有独立账户</span><span>Binance · USDT 永续</span></div>
       </aside>
       <main id="main" class="main-content" aria-label="模拟交易工作区"><div class="page-empty"><span class="loading-dot"></span><h1>正在连接模拟交易后台</h1><p>任务、行情与交易记录均从本地服务读取。</p></div></main>
     </div>
-    <footer class="app-footer"><span>公开行情 · 独立模拟资金 · 北京时间 UTC+8</span><span>图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供</span></footer>
+    <footer class="app-footer"><span id="workspace-footer">公开行情 · 独立模拟资金 · 北京时间 UTC+8</span><span>图表由 <a href="https://www.tradingview.com/" target="_blank" rel="noopener noreferrer">TradingView Lightweight Charts™</a> 提供</span></footer>
   </div>
   <dialog id="rename-task-dialog" class="rename-task-dialog" aria-labelledby="rename-task-heading">
     <form id="rename-task-form">
@@ -34,6 +39,19 @@
       <div class="actions gap">
         <button id="rename-task-cancel" class="button" type="button">取消</button>
         <button id="rename-task-save" class="button button-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="task-folder-dialog" class="rename-task-dialog" aria-labelledby="task-folder-heading">
+    <form id="task-folder-form">
+      <h2 id="task-folder-heading"></h2>
+      <label id="task-folder-name-field" class="field gap-small"><span>文件夹名称</span><input id="task-folder-name" maxlength="40"></label>
+      <label id="task-folder-target-field" class="field gap-small"><span>目标文件夹</span><select id="task-folder-target"></select></label>
+      <p id="task-folder-error" class="form-error" role="alert" hidden></p>
+      <div class="actions gap">
+        <button id="task-folder-delete" class="button button-danger" type="button" hidden>删除文件夹</button>
+        <button id="task-folder-cancel" class="button" type="button">取消</button>
+        <button id="task-folder-save" class="button button-primary" type="submit">保存</button>
       </div>
     </form>
   </dialog>
@@ -51,6 +69,56 @@
         <button id="wecom-close" class="button" type="button">关闭</button>
         <button id="wecom-test" class="button" type="button">发送测试消息</button>
         <button id="wecom-save" class="button button-primary" type="submit">保存地址</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="live-config-dialog" class="rename-task-dialog live-dialog" aria-labelledby="live-config-heading">
+    <form id="live-config-form">
+      <h2 id="live-config-heading"></h2>
+      <p id="live-config-summary" class="subtitle"></p>
+      <label id="live-config-environment-field" class="field gap-small" hidden>
+        <span>部署环境</span>
+        <select id="live-config-environment">
+          <option value="demo">合约测试环境</option>
+          <option value="production">正式子账户</option>
+        </select>
+      </label>
+      <div id="live-config-fields" class="field-grid gap"></div>
+      <p id="live-config-note" class="form-note" role="status"></p>
+      <p id="live-config-error" class="form-error" role="alert" hidden></p>
+      <div class="actions gap">
+        <button class="button" type="button" data-action="live-config-cancel">取消</button>
+        <button id="live-config-save" class="button button-primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="live-connection-dialog" class="rename-task-dialog live-dialog" aria-labelledby="live-connection-heading">
+    <form id="live-connection-form" method="post" autocomplete="off">
+      <h2 id="live-connection-heading">币安 API 设置</h2>
+      <label class="field gap-small">
+        <span>凭据所属环境</span>
+        <select id="live-connection-environment">
+          <option value="demo">币安合约测试</option>
+          <option value="production">币安正式子账户</option>
+        </select>
+      </label>
+      <p class="form-note">此处保存和验证所选环境的账户凭据。执行环境由服务端配置。</p>
+      <p id="live-connection-status" class="notice gap-small" role="status"></p>
+      <div class="field-grid gap" id="live-connection-fields">
+        <label class="field">
+          <span>API Key</span>
+          <input id="live-api-key" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required>
+        </label>
+        <label class="field">
+          <span>API Secret</span>
+          <input id="live-api-secret" type="password" autocomplete="off" spellcheck="false" autocapitalize="none" required>
+        </label>
+      </div>
+      <p id="live-connection-error" class="form-error" role="alert" hidden></p>
+      <div class="actions gap">
+        <button class="button" id="live-connection-close" type="button">关闭</button>
+        <button class="button" id="live-connection-check" type="button">验证已保存凭据</button>
+        <button class="button button-primary" id="live-connection-save" type="submit">验证并保存</button>
       </div>
     </form>
   </dialog>

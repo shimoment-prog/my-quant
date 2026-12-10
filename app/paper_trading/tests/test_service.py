@@ -138,9 +138,25 @@ class ServiceTests(unittest.TestCase):
             self.event("bar", signal_bar)
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], webhook)
-            self.assertIn("模拟开仓信号", calls[0][1])
-            self.assertIn("ETHUSDT", calls[0][1])
-            self.assertIn("保证金 50 USDT · 2 倍杠杆", calls[0][1])
+            self.assertEqual(calls[0][1].split("\n"), [
+                "😊模拟交易开仓提醒",
+                "",
+                "任务：隔离实验",
+                "方向：🟢 做多",
+                "品种：ETHUSDT",
+                "周期：1分钟",
+                "",
+                "进场参考价：101.00",
+                "当前价格：暂不可用",
+                "止损价格：99.99",
+                "止盈价格：102.52",
+                "",
+                "开仓保证金：50 USDT",
+                "杠杆：2倍",
+                "",
+                "信号确认：11:21:00",
+                "有效至：11:22:00",
+            ])
             self.assertIsNotNone(self.manager.detail(disabled)["pending_order"])
 
     def test_wecom_backfill_does_not_notify(self):
@@ -1112,6 +1128,35 @@ class ServiceTests(unittest.TestCase):
         self.manager._save(rt)
         self.assertEqual(self.store.load_tasks(), [])
         self.assertEqual(self.store.logs(identifier), [])
+
+    def test_task_folders_keep_account_state_and_remove_only_memberships(self):
+        active, draft = self.create(), self.create(start=False)
+        self.ready(active)
+        self.open_position(active)
+        account = self.manager.detail(active)
+        folder = self.manager.save_task_folder("  模拟策略  ")["folder"]
+        self.assertEqual(folder["name"], "模拟策略")
+        with self.assertRaisesRegex(ValueError, "已存在"):
+            self.manager.save_task_folder("模拟策略")
+        with self.assertRaisesRegex(KeyError, "文件夹不存在"):
+            self.manager.move_task_to_folder(active, "missing")
+        for identifier in (active, draft):
+            self.manager.move_task_to_folder(identifier, folder["id"])
+        updated = self.manager.save_task_folder("实际跟踪", folder["id"])["folder"]
+        reopened = Store(Path(self.tmp.name) / "state.db")
+        try:
+            self.assertEqual(reopened.task_folders(), ([updated], {active: folder["id"], draft: folder["id"]}))
+        finally:
+            reopened.close()
+        self.assertEqual(self.manager.detail(active), account)
+        self.assertEqual({task["folder_id"] for task in self.manager.task_sidebar()["tasks"]}, {folder["id"]})
+
+        self.manager.delete(draft)
+        self.assertEqual(self.store.task_folders()[1], {active: folder["id"]})
+        self.manager.delete_task_folder(folder["id"])
+        self.assertEqual(self.store.task_folders(), ([], {}))
+        self.assertEqual(self.manager.task_sidebar()["tasks"][0]["folder_id"], None)
+        self.assertEqual(self.manager.detail(active), account)
 
     def test_http_contract_rejects_cross_origin_and_invalid_json(self):
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(self.manager, 0))

@@ -23,3 +23,93 @@
 }
 .rename-task-dialog::backdrop { background: #10141c80; }
 .rename-task-dialog .actions { justify-content: flex-end; }
+
+.new-folder {
+  align-self: flex-start;
+  margin: 0 4px 10px;
+}
+.task-folder {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.task-folder-heading {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.folder-toggle, .folder-edit {
+  min-height: 34px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+}
+.folder-toggle {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  padding: 6px 8px;
+  text-align: left;
+  font-size: 13px;
+}
+.folder-toggle:disabled { opacity: 1; cursor: default; }
+.folder-toggle:not(:disabled):hover, .folder-edit:hover { background: var(--soft); }
+.folder-chevron { font-size: 19px; line-height: 1; color: var(--muted); }
+.folder-toggle[aria-expanded="true"] .folder-chevron { transform: rotate(90deg); }
+.folder-label { flex: 1; overflow-wrap: anywhere; }
+.folder-count { font-size: 11px; color: var(--muted); }
+.folder-edit { flex: 0 0 30px; padding: 4px; font-size: 16px; }
+.folder-tasks { display: grid; gap: 3px; padding: 0 4px 4px; }
+.folder-tasks .task-item { padding: 8px; }
+.folder-tasks .sidebar-empty { padding: 5px 8px; }
+.unfiled-heading { padding: 7px 5px 0; font-size: 11px; color: var(--muted); }
+@media (max-width: 600px) {
+  .task-list.has-folders { display: grid; max-height: 270px; overflow: auto; }
+}
+
+.mode-switch {
+  display: inline-flex;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--soft);
+}
+.mode-switch .button { background: transparent; border-color: transparent; white-space: nowrap; }
+.mode-switch .button[aria-pressed="true"] { color: var(--primary); background: var(--surface); border-color: var(--line); }
+.mode-switch [data-environment="production"][aria-pressed="true"] { color: var(--warning); }
+.app-header .mode-switch { margin-right: auto; }
+.app-header .brand { flex-shrink: 0; }
+.live-heading { flex-wrap: wrap; }
+.live-environment {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 14px 17px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--primary);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.live-environment p { color: var(--muted); font-size: 12px; }
+.live-environment.is-production { border-left-color: var(--warning); }
+.live-environment.is-production h2 { color: var(--warning); }
+.live-trade-summary { padding-top: 14px; border-top: 1px solid var(--line); }
+.live-price-chart { height: 340px; }
+.live-oscillator-chart { height: 128px; border-top: 1px solid var(--line); }
+.live-dialog { width: min(560px, calc(100% - 28px)); }
+@media (max-width: 680px) {
+  .app-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; height: auto; }
+  .app-header .mode-switch { grid-column: 1 / -1; grid-row: 2; }
+  .header-actions { justify-content: flex-end; flex-wrap: wrap; }
+  .header-actions > .connection-label { display: none; }
+}
+@media (max-width: 600px) {
+  .live-price-chart { height: 290px; }
+}

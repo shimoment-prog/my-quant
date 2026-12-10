@@ -1,0 +1,83 @@
+{
+  "status": "pass",
+  "data_sha256": "7264e442642781782e153b52e437fc7c3485505d044b1176543392ea212bc6fa",
+  "request_sha256": "7f88fe7bf7c1d493bfa5062d7fbd6857cfb2c2e20b1f3d94fed45457995b23a6",
+  "verified": {
+    "five_years": {
+      "A": {
+        "status": "pass",
+        "result_sha256": "752802e3aa39b2fbbaba8c14cfe384696a552080dbd453405eccc33f12922ef2",
+        "closed_trades_checked": 664,
+        "open_trades_checked": 0,
+        "equity_points_checked": 43824,
+        "chart_candles_checked": 44568,
+        "indicator_points_checked": 311872
+      },
+      "B": {
+        "status": "pass",
+        "result_sha256": "0a1ecf361ef677ab34bbe64f76b3cfabde7cb047360d3e87cc21bf1c581ad34c",
+        "closed_trades_checked": 564,
+        "open_trades_checked": 0,
+        "equity_points_checked": 43824,
+        "chart_candles_checked": 44568,
+        "indicator_points_checked": 311872
+      },
+      "C": {
+        "status": "pass",
+        "result_sha256": "b35017358d9768ff9c14eb575866e17a91da94fd088c4e0b82f153b645d59cfb",
+        "closed_trades_checked": 640,
+        "open_trades_checked": 0,
+        "equity_points_checked": 43824,
+        "chart_candles_checked": 44568,
+        "indicator_points_checked": 311872
+      },
+      "D": {
+        "status": "pass",
+        "result_sha256": "6f653030d7e580f62b9a7c20451fc517fc4d3fdde9a3e7205f18ee12e9c26bae",
+        "closed_trades_checked": 537,
+        "open_trades_checked": 0,
+        "equity_points_checked": 43824,
+        "chart_candles_checked": 44568,
+        "indicator_points_checked": 311872
+      }
+    },
+    "last_two_years": {
+      "A": {
+        "status": "pass",
+        "result_sha256": "af371edc1471d4fb8d204a175f76ebe82299407184a193135125913bd5ff08c9",
+        "closed_trades_checked": 262,
+        "open_trades_checked": 0,
+        "equity_points_checked": 17520,
+        "chart_candles_checked": 18264,
+        "indicator_points_checked": 127848
+      },
+      "B": {
+        "status": "pass",
+        "result_sha256": "7c7496a65e5618741639be5e48ae994d4108fca6f1b730b61915add55fbf66c4",
+        "closed_trades_checked": 226,
+        "open_trades_checked": 0,
+        "equity_points_checked": 17520,
+        "chart_candles_checked": 18264,
+        "indicator_points_checked": 127848
+      },
+      "C": {
+        "status": "pass",
+        "result_sha256": "9b8a0f451f72424cd1800824976b68d71e054709a4d03dc1cc0d84474fc3a83d",
+        "closed_trades_checked": 254,
+        "open_trades_checked": 0,
+        "equity_points_checked": 17520,
+        "chart_candles_checked": 18264,
+        "indicator_points_checked": 127848
+      },
+      "D": {
+        "status": "pass",
+        "result_sha256": "d970c348a80a55e7f2eead81d36827db2098b8d7b31dc91ca176d67ccaaaae7e",
+        "closed_trades_checked": 215,
+        "open_trades_checked": 0,
+        "equity_points_checked": 17520,
+        "chart_candles_checked": 18264,
+        "indicator_points_checked": 127848
+      }
+    }
+  }
+}

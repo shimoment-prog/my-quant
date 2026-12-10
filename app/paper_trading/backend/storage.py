@@ -26,6 +26,14 @@ class Store:
             CREATE TABLE IF NOT EXISTS tasks (
                 id TEXT PRIMARY KEY, document TEXT NOT NULL, state TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_folders (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS task_folder_memberships (
+                task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                folder_id TEXT NOT NULL REFERENCES task_folders(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS task_folder_memberships_folder ON task_folder_memberships(folder_id);
             CREATE TABLE IF NOT EXISTS strategies (
                 id TEXT NOT NULL, version INTEGER NOT NULL, document TEXT NOT NULL,
                 PRIMARY KEY (id, version)
@@ -141,6 +149,41 @@ class Store:
     def delete(self, identifier):
         with self.lock, self.db:
             self.db.execute("DELETE FROM tasks WHERE id=?", (identifier,))
+
+    def task_folders(self):
+        with self.lock:
+            folders = [dict(id=identifier, name=name) for identifier, name in
+                       self.db.execute("SELECT id,name FROM task_folders ORDER BY rowid")]
+            memberships = dict(self.db.execute("SELECT task_id,folder_id FROM task_folder_memberships"))
+        return folders, memberships
+
+    def save_task_folder(self, identifier, name, *, create=False):
+        with self.lock, self.db:
+            try:
+                if create:
+                    self.db.execute("INSERT INTO task_folders(id,name) VALUES(?,?)", (identifier, name))
+                elif self.db.execute("UPDATE task_folders SET name=? WHERE id=?", (name, identifier)).rowcount == 0:
+                    raise KeyError("文件夹不存在")
+            except sqlite3.IntegrityError as exc:
+                raise ValueError("文件夹名称已存在") from exc
+        return {"id": identifier, "name": name}
+
+    def delete_task_folder(self, identifier):
+        with self.lock, self.db:
+            if self.db.execute("DELETE FROM task_folders WHERE id=?", (identifier,)).rowcount == 0:
+                raise KeyError("文件夹不存在")
+
+    def move_task_to_folder(self, task_id, folder_id):
+        with self.lock, self.db:
+            if folder_id is None:
+                self.db.execute("DELETE FROM task_folder_memberships WHERE task_id=?", (task_id,))
+            elif self.db.execute(
+                "INSERT INTO task_folder_memberships(task_id,folder_id) "
+                "SELECT ?,id FROM task_folders WHERE id=? "
+                "ON CONFLICT(task_id) DO UPDATE SET folder_id=excluded.folder_id",
+                (task_id, folder_id),
+            ).rowcount == 0:
+                raise KeyError("文件夹不存在")
 
     def strategies(self):
         with self.lock:

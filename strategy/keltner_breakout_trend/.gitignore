@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+/1h/*/data/
+/1h/*/cases/
+/1h/*/validation/
+/1h/*/results/
