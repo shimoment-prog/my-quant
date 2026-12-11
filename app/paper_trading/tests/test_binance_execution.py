@@ -58,6 +58,7 @@ class BinanceExecutionTests(unittest.TestCase):
         self.assertEqual(params["price"], "1234.50")
         self.assertEqual(params["newClientOrderId"], "task:entry/1")
         self.assertEqual(params["newOrderRespType"], "RESULT")
+        self.assertNotIn("positionSide", params)
 
     def test_algo_endpoints_and_two_reduce_semantics(self):
         exchange = OfflineExchange(response({"algoId": 1}), response({"algoId": 2}),
@@ -120,6 +121,54 @@ class BinanceExecutionTests(unittest.TestCase):
         self.assertFalse(client.position_mode())
         with self.assertRaises(ExchangeError):
             client.position("ETHUSDT")
+
+    def test_position_risk_keeps_both_hedge_legs_separate_and_omits_flat_legs(self):
+        long = {"symbol": "ETHUSDT", "positionSide": "LONG", "positionAmt": "0.2", "liquidationPrice": "500"}
+        short = {"symbol": "ETHUSDT", "positionSide": "SHORT", "positionAmt": "-0.2", "liquidationPrice": "2500"}
+        exchange = OfflineExchange(response([long, short]), response([short]), response([long, short]), response([]))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        self.assertEqual(client.positions("ETHUSDT"), {"LONG": long, "SHORT": short})
+        self.assertEqual(client.position("ETHUSDT", position_side="LONG")["positionAmt"], "0")
+        self.assertEqual(client.position("ETHUSDT", position_side="SHORT"), short)
+        self.assertEqual(client.positions("ETHUSDT"), {})
+
+    def test_position_risk_rejects_duplicate_mixed_and_inconsistent_sides(self):
+        long = {"symbol": "ETHUSDT", "positionSide": "LONG", "positionAmt": "1", "liquidationPrice": "500"}
+        both = {**long, "positionSide": "BOTH"}
+        exchange = OfflineExchange(response([long, long]), response([long, both]),
+                                   response([{**long, "positionAmt": "-1"}]))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        for _ in range(3):
+            with self.assertRaises(ExchangeError):
+                client.positions("ETHUSDT")
+
+    def test_hedge_orders_include_the_leg_without_reduce_only(self):
+        exchange = OfflineExchange(*(response({}) for _ in range(6)))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        client.ioc("ETHUSDT", "BUY", "0.002", "1234", "task:long", position_side="LONG")
+        client.ioc("ETHUSDT", "SELL", "0.003", "1234", "task:short", position_side="SHORT")
+        client.protect("ETHUSDT", "SELL", None, "1200", "STOP_MARKET", "task:stop:long", position_side="LONG")
+        client.protect("ETHUSDT", "BUY", None, "1290", "STOP_MARKET", "task:stop:short", position_side="SHORT")
+        client.reduce_market("ETHUSDT", "SELL", "0.002", "task:exit:long", position_side="LONG")
+        client.reduce_market("ETHUSDT", "BUY", "0.003", "task:exit:short", position_side="SHORT")
+        params = [read_params(request) for request in exchange.requests]
+        self.assertEqual([(row["side"], row["positionSide"]) for row in params], [
+            ("BUY", "LONG"), ("SELL", "SHORT"), ("SELL", "LONG"), ("BUY", "SHORT"),
+            ("SELL", "LONG"), ("BUY", "SHORT"),
+        ])
+        self.assertTrue(all("reduceOnly" not in row for row in params))
+        for row in params[2:4]:
+            self.assertEqual(row["closePosition"], "true")
+            self.assertNotIn("quantity", row)
+
+    def test_hedge_protection_and_emergency_exit_reject_opening_directions(self):
+        exchange = OfflineExchange()
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        with self.assertRaises(ExchangeError):
+            client.protect("ETHUSDT", "BUY", None, "1200", "STOP_MARKET", "task:stop", position_side="LONG")
+        with self.assertRaises(ExchangeError):
+            client.reduce_market("ETHUSDT", "SELL", "0.002", "task:exit", position_side="SHORT")
+        self.assertEqual(exchange.requests, [])
 
     def test_mark_history_requires_contiguous_minutes_and_uses_demo_origin(self):
         bars = [

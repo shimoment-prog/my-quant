@@ -21,8 +21,8 @@ from app.paper_trading.server import handler_for
 STEP = 60000
 
 
-def bar(index, opened=100, closed=101):
-    return {"open_time_ms": index * STEP, "close_time_ms": (index + 1) * STEP - 1,
+def bar(index, opened=100, closed=101, *, step=STEP):
+    return {"open_time_ms": index * step, "close_time_ms": (index + 1) * step - 1,
             "open": str(opened), "close": str(closed), "high": str(max(opened, closed) + 1),
             "low": str(min(opened, closed) - 1), "volume": "10"}
 
@@ -94,8 +94,8 @@ class ServiceTests(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def create(self, capital=1000, amount=50, start=True):
-        return self.manager.create({"name": "隔离实验", "symbol": "ETHUSDT", "interval": "1m",
+    def create(self, capital=1000, amount=50, start=True, *, interval="1m"):
+        return self.manager.create({"name": "隔离实验", "symbol": "ETHUSDT", "interval": interval,
             "strategy": self.strategy, "account": {**DEFAULT_ACCOUNT, "initial_capital": capital,
                 "order_amount": amount, "leverage": 2}, "start": start})["id"]
 
@@ -115,7 +115,10 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.manager.update(legacy["id"], {**body, "interval": "1h"})["task"]["interval"], "1h")
 
     def test_wecom_live_signal_is_sent_only_for_the_enabled_task(self):
-        enabled, disabled = self.create(), self.create()
+        hour_ms = 60 * STEP
+        self.client.bars = [bar(i, step=hour_ms) for i in range(200)]
+        self.client.clock = 200 * hour_ms + 1
+        enabled, disabled = self.create(interval="1h"), self.create(interval="1h")
         self.ready(enabled)
         self.ready(disabled)
         webhook = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=00000000-0000-0000-0000-000000000001"
@@ -132,10 +135,11 @@ class ServiceTests(unittest.TestCase):
             finished.set()
 
         with patch("app.paper_trading.backend.service.send_message", side_effect=send):
-            signal_bar = {**bar(200), "received_ms": 201 * STEP, "event_time_ms": 201 * STEP}
-            self.event("bar", signal_bar)
+            delayed_ms = 201 * hour_ms + 2 * STEP
+            signal_bar = {**bar(200, step=hour_ms), "received_ms": delayed_ms, "event_time_ms": delayed_ms}
+            self.event("bar", signal_bar, interval="1h")
             self.assertTrue(finished.wait(1))
-            self.event("bar", signal_bar)
+            self.event("bar", signal_bar, interval="1h")
             self.assertEqual(len(calls), 1)
             self.assertEqual(calls[0][0], webhook)
             self.assertEqual(calls[0][1].split("\n"), [
@@ -144,7 +148,7 @@ class ServiceTests(unittest.TestCase):
                 "任务：隔离实验",
                 "方向：🟢 做多",
                 "品种：ETHUSDT",
-                "周期：1分钟",
+                "周期：1小时",
                 "",
                 "进场参考价：101.00",
                 "当前价格：暂不可用",
@@ -154,8 +158,8 @@ class ServiceTests(unittest.TestCase):
                 "开仓保证金：50 USDT",
                 "杠杆：2倍",
                 "",
-                "信号确认：11:21:00",
-                "有效至：11:22:00",
+                "信号确认：17:00:00",
+                "有效至：18:00:00",
             ])
             self.assertIsNotNone(self.manager.detail(disabled)["pending_order"])
 
@@ -186,14 +190,14 @@ class ServiceTests(unittest.TestCase):
             time.sleep(.005)
         self.fail("task did not initialize")
 
-    def event(self, kind, data):
+    def event(self, kind, data, *, interval="1m"):
         if kind == "bar":
             self.client.clock = max(self.client.clock, data["close_time_ms"] + 1,
                                     data.get("received_ms", 0), data.get("event_time_ms", 0))
             self.client.bars = [row for row in self.client.bars if row["open_time_ms"] != data["open_time_ms"]]
             self.client.bars.append(copy.deepcopy(data))
             self.client.bars.sort(key=lambda row: row["open_time_ms"])
-        self.manager._feed_event(("ETHUSDT", "1m"), kind, data)
+        self.manager._feed_event(("ETHUSDT", interval), kind, data)
 
     def quote(self, price, stamp, identifier):
         quote = trade_quote(price, stamp, identifier)

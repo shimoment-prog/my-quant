@@ -104,6 +104,10 @@
 .status.waiting, .status.protecting { color: var(--primary); background: color-mix(in srgb, var(--primary) 9%, var(--surface)); }
 .status.takeover { color: var(--purple); background: color-mix(in srgb, var(--purple) 9%, var(--surface)); }
 .status.blocked { color: var(--negative); background: color-mix(in srgb, var(--negative) 9%, var(--surface)); }
+.status.stopping { color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--surface)); }
+.status.closing { color: var(--negative); background: color-mix(in srgb, var(--negative) 9%, var(--surface)); }
+.live-task-operations .subtitle { margin-top: 8px; }
+.live-archive-toggle { width: 100%; }
 .live-trade-summary { padding-top: 14px; border-top: 1px solid var(--line); }
 .live-price-chart { height: 340px; }
 .live-oscillator-chart { height: 128px; border-top: 1px solid var(--line); }
@@ -116,4 +120,5 @@
 }
 @media (max-width: 600px) {
   .live-price-chart { height: 290px; }
+  .task-list:not(.has-folders) .live-archive-toggle { width: auto; flex: none; }
 }

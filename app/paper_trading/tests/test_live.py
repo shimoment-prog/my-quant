@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from app.paper_trading.backend.binance_execution import ExchangeError
 from app.paper_trading.backend.engine import KELTNER_STRATEGY_ID
 from app.paper_trading.backend.live import LiveService
+from app.paper_trading.backend.wecom import WeComError
 
 
 SYMBOL = "ETHUSDT"
@@ -111,6 +112,78 @@ class LiveExecutionTests(unittest.TestCase):
         self.algos[identifier] = record
         return record
 
+    def connection_events(self):
+        return self.service.db.execute(
+            "SELECT message, delivery FROM events WHERE task_id IS NULL AND type LIKE 'connection%' ORDER BY id"
+        ).fetchall()
+
+    def test_signed_account_read_updates_api_badge_and_short_flat_outage_stays_local(self):
+        task = self.service.tasks[self.task_id]
+        task["signal"] = None
+        self.assertEqual(self.service.snapshot()["api_connection"]["status"], "unchecked")
+        self.tick()
+        state = self.service.snapshot()
+        self.assertEqual(state["api_connection"]["status"], "available")
+        self.assertEqual(state["api_connection"]["checked_ms"], self.now)
+        self.market.account.assert_called_once_with()
+
+        self.now += 3000
+        self.market.account.side_effect = ExchangeError("币安请求失败")
+        self.tick()
+        state = self.service.snapshot()
+        self.assertFalse(state["connected"])
+        self.assertEqual(state["message"], "币安请求失败")
+        self.assertEqual(state["tasks"][0]["status"], "recovering")
+        self.assertTrue(self.connection_events())
+        self.assertTrue(all(event["delivery"] is None for event in self.connection_events()))
+
+        self.now += 80_000
+        self.market.account.side_effect = None
+        self.tick()
+        self.assertTrue(self.service.snapshot()["connected"])
+        self.assertEqual(task["status"], "running")
+        self.assertTrue(all(event["delivery"] is None for event in self.connection_events()))
+
+    def test_sustained_flat_outage_queues_one_alert_and_one_recovery(self):
+        self.service.tasks[self.task_id]["signal"] = None
+        self.tick()
+        self.now += 3000
+        self.market.account.side_effect = ExchangeError("币安请求失败")
+        self.tick()
+        self.now += 89_999
+        self.tick()
+        self.assertTrue(all(event["delivery"] is None for event in self.connection_events()))
+
+        self.now += 1
+        self.tick()
+        self.now += 3000
+        self.tick()
+        pending = [event["message"] for event in self.connection_events() if event["delivery"] == "pending"]
+        self.assertEqual(len(pending), 1)
+        self.assertIn("连接异常", pending[0])
+
+        self.now += 3000
+        self.market.account.side_effect = None
+        self.tick()
+        pending = [event["message"] for event in self.connection_events() if event["delivery"] == "pending"]
+        self.assertEqual(len(pending), 2)
+        self.assertIn("连接已恢复", pending[-1])
+
+    def test_connection_outage_with_managed_order_is_reported_immediately(self):
+        self.service.tasks[self.task_id]["signal"] = None
+        self.tick()
+        task = self.service.tasks[self.task_id]
+        task["order"] = {"id": "qe-pending"}
+        self.now += 3000
+        self.market.position.side_effect = ExchangeError("币安请求失败")
+        self.tick()
+
+        pending = [event["message"] for event in self.connection_events() if event["delivery"] == "pending"]
+        self.assertEqual(len(pending), 1)
+        self.assertIn("连接异常", pending[0])
+        self.assertFalse(self.service.snapshot()["connected"])
+        self.assertEqual(task["status"], "recovering")
+
     def test_recovery_invalidates_signal_that_reached_original_exit(self):
         for high, low in [("105", "99"), ("101", "95")]:
             with self.subTest(high=high, low=low):
@@ -184,13 +257,40 @@ class LiveExecutionTests(unittest.TestCase):
             return {"status": "EXPIRED", "executedQty": "0.25", "avgPrice": "99.00",
                     "orderId": 44, "updateTime": self.now}
 
+        def protect_stop_only(symbol, side, quantity, trigger, kind, identifier):
+            if kind == "TAKE_PROFIT_MARKET":
+                raise ExchangeError("止盈提交失败")
+            return self.remember_protection(symbol, side, quantity, trigger, kind, identifier)
+
+        def pending_notifications():
+            return [row["type"] for row in self.service.db.execute(
+                "SELECT type FROM events WHERE task_id=? AND delivery='pending' ORDER BY id", (self.task_id,)
+            )]
+
         self.market.ioc.side_effect = filled_entry
+        self.market.protect.side_effect = protect_stop_only
         entry_time = self.now
         self.tick()
+        self.assertEqual(pending_notifications(), ["entry_filled", "protection_failed"])
+
+        self.service.configure(self.task_id, {"margin": 150})
+        self.market.protect.side_effect = self.remember_protection
+        self.tick()
+        self.close_service()
+        self.open_service()
+        self.tick()
+        confirmed_notifications = ["entry_filled", "protection_failed", "protection_confirmed"]
+        self.assertEqual(pending_notifications(), confirmed_notifications)
+
         _, target = self.algos
         self.algos.pop(target)
         self.position_amount = "0"
         self.now += 60_000
+        self.market.trades.return_value = []
+        self.tick()
+        self.tick()
+        self.assertEqual(pending_notifications(), confirmed_notifications)
+
         self.market.trades.return_value = [
             {"orderId": 44, "time": entry_time, "side": "BUY", "qty": "0.25",
              "price": "99", "realizedPnl": "0", "commission": "0.10", "commissionAsset": "USDT"},
@@ -212,8 +312,126 @@ class LiveExecutionTests(unittest.TestCase):
         self.assertEqual((trade["status"], trade["exit_fill"], trade["net_pnl"]), ("closed", 105, 1.28))
         self.assertIsNone(detail["task"]["position"])
         self.assertEqual(sum(event["type"] == "closed" for event in detail["events"]), 1)
+        self.assertEqual(pending_notifications(), [*confirmed_notifications, "closed"])
         self.market.cancel_algo.assert_called_once()
         self.market.ioc.assert_called_once()
+
+        self.service.wecom_webhook = "fixture-webhook"
+        self.market.account.reset_mock()
+        self.market.account.side_effect = [
+            {"assets": [{"asset": "USDT", "marginBalance": "5432.10"}]},
+            {"assets": [{"asset": "USDT", "marginBalance": "5432.10"}]},
+            {"assets": [{"asset": "BTC", "marginBalance": "0.01"},
+                        {"asset": "USDT", "marginBalance": "5432.10", "availableBalance": "3210"}]},
+            {"assets": [{"asset": "USDT", "marginBalance": "6789.10"}]},
+        ]
+        with patch(
+            "app.paper_trading.backend.live.send_message",
+            side_effect=[None, None, None, WeComError("fixture timeout"), None],
+        ) as send, patch.object(
+            self.service.closed, "wait", side_effect=lambda _: self.service.closed.set()
+        ):
+            self.service._deliver()
+            self.assertEqual(pending_notifications(), ["closed"])
+            self.service.closed.clear()
+            self.now += 60_000
+            self.service._deliver()
+        self.assertEqual(self.market.account.call_count, 3)
+        entry, alert, protection, first_close, second_close = [call.args[1] for call in send.call_args_list]
+        self.assertEqual(entry.splitlines(), [
+            "😊 实盘交易开仓提醒",
+            "",
+            "环境：币安合约测试环境",
+            "任务：ETH",
+            "方向：🟢 做多",
+            "品种：ETHUSDT",
+            "周期：1小时",
+            "",
+            "进场参考价：100.00",
+            "实际成交均价：99.00",
+            "成交数量：0.25 ETH",
+            "止损触发价：95.00",
+            "止盈触发价：105.00",
+            "保护单：🟡 待确认",
+            "",
+            "开仓保证金设置：100.00 USDT",
+            "杠杆：5倍 · 逐仓",
+            "开仓后账户资金总额：5,432.10 USDT",
+            "成交时间：16:00:01",
+        ])
+        self.assertEqual(protection.splitlines(), [
+            "保护单：✅ 已确认" if line == "保护单：🟡 待确认" else line for line in entry.splitlines()
+        ])
+        self.assertEqual(alert.splitlines()[:9], [
+            "🔴 实盘交易告警 · 保护单异常",
+            "",
+            "环境：币安合约测试环境",
+            "任务：ETH",
+            "品种：ETHUSDT",
+            "方向：🟢 多单",
+            "",
+            "情况：保护单等待币安确认",
+            "处理建议：到币安核对仓位和止盈止损委托。",
+        ])
+        self.assertEqual(first_close, second_close)
+        self.assertEqual(second_close.splitlines(), [
+            "✅ 实盘交易平仓提醒",
+            "",
+            "环境：币安合约测试环境",
+            "任务：ETH",
+            "方向：🟢 多单",
+            "品种：ETHUSDT",
+            "",
+            "开仓均价：99.00",
+            "平仓均价：105.00",
+            "平仓数量：0.25 ETH",
+            "本单净盈亏：+1.28 USDT",
+            "平仓后账户资金总额：5,432.10 USDT",
+            "",
+            "开仓时间：16:00:01",
+            "平仓时间：16:01:01",
+        ])
+        self.assertEqual(pending_notifications(), [])
+
+    def test_confirmed_notice_supersedes_only_its_undelivered_pending_notice(self):
+        self.service.wecom_webhook = "fixture-webhook"
+        with self.service.db:
+            self.service._journal(self.task_id, "entry_filled", "开仓成交", {"trade_id": "earlier"}, True)
+            self.service._journal(self.task_id, "entry_filled", "开仓成交", {"trade_id": "current"}, True)
+            self.service._journal(self.task_id, "protection_confirmed", "保护单确认", {"trade_id": "current"}, True)
+
+        with patch(
+            "app.paper_trading.backend.live.send_message",
+            side_effect=[WeComError("fixture timeout"), WeComError("fixture timeout"), None],
+        ) as send, patch.object(self.service.closed, "wait", side_effect=lambda _: self.service.closed.set()):
+            self.service._deliver()
+
+        self.assertEqual(send.call_count, 3)
+        self.assertIn("保护单：✅ 已确认", send.call_args.args[1])
+        rows = self.service.db.execute("SELECT delivery FROM events WHERE delivery IS NOT NULL ORDER BY id")
+        self.assertEqual([row["delivery"] for row in rows], ["pending", "superseded", "sent"])
+
+    def test_closed_notice_still_sends_when_equity_lookup_fails(self):
+        self.service.wecom_webhook = "fixture-webhook"
+        self.market.account.side_effect = ExchangeError("币安请求失败")
+        with self.service.db:
+            self.service._journal(self.task_id, "closed", "平仓成交已核对", {
+                "side": "short", "quantity": 0.25, "entry_fill": 99, "exit_fill": 100, "net_pnl": None,
+                "exit_time_ms": self.now,
+            }, True)
+
+        with patch("app.paper_trading.backend.live.send_message") as send, patch.object(
+            self.service.closed, "wait", side_effect=lambda _: self.service.closed.set()
+        ):
+            self.service._deliver()
+
+        self.market.account.assert_called_once_with()
+        send.assert_called_once()
+        notice = send.call_args.args[1]
+        self.assertIn("方向：🔴 空单", notice)
+        self.assertIn("平仓后账户资金总额：暂不可用", notice)
+        event = self.service.db.execute("SELECT delivery FROM events WHERE type='closed'").fetchone()
+        self.assertEqual(event["delivery"], "sent")
 
     def test_missing_average_in_order_result_uses_query_before_protecting(self):
         def filled_entry(*args):

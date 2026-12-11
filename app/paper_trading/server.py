@@ -251,7 +251,7 @@ def handler_for(manager, port, live_service=None, *, alternate_live_service=None
                         if "folder_id" not in body:
                             raise ValueError("请选择文件夹或移至未分组")
                         return self._send(service.move_task_to_folder(parts[1], body["folder_id"]))
-                    if parts[2] in {"start", "pause", "takeover", "resume"}:
+                    if parts[2] in {"start", "pause", "takeover", "resume", "stop", "close", "archive", "restore"}:
                         if self.headers.get("Content-Length", "0") != "0":
                             self._body()
                         return self._send(service.task_action(parts[1], parts[2]))
@@ -259,8 +259,11 @@ def handler_for(manager, port, live_service=None, *, alternate_live_service=None
                 return self._send(service.configure(parts[1], self._body()))
             elif self.command == "PUT" and len(parts) == 2 and parts[0] == "task-folders":
                 return self._send(service.save_task_folder(self._body().get("name"), parts[1]))
-            elif self.command == "DELETE" and len(parts) == 2 and parts[0] == "task-folders":
-                return self._send(service.delete_task_folder(parts[1]))
+            elif self.command == "DELETE" and len(parts) == 2:
+                if parts[0] == "task-folders":
+                    return self._send(service.delete_task_folder(parts[1]))
+                if parts[0] == "tasks":
+                    return self._send(service.delete_task(parts[1]))
             self._send({"error": "接口或资源不存在"}, 404)
 
         def do_GET(self):

@@ -1,0 +1,61 @@
+{
+  "strategy_name": "双肯特纳逆势 · 50 / 3 / 4 · 反向 DI ≤ 25 · ADX < 55",
+  "strategy_version": "1.0.0",
+  "symbol": "TRXUSDT",
+  "market": "Binance USD-M perpetual",
+  "interval": "1h",
+  "timezone": "Asia/Shanghai",
+  "start": "2020-02-15T09:00:00+00:00",
+  "end": "2026-12-11T00:00:00+00:00",
+  "warmup_start": "2020-01-15T09:00:00+00:00",
+  "warmup_bars": 744,
+  "account": {
+    "initial_capital": 10000,
+    "fixed_margin": 400,
+    "leverage": 10,
+    "fee_percent": 0.05,
+    "slippage_ticks": 0
+  },
+  "filters": {
+    "tick_size": 1e-05,
+    "qty_step": 1.0,
+    "min_qty": 1.0,
+    "min_notional": 5.0,
+    "max_qty": 5000000.0
+  },
+  "parameters": {
+    "ema_length": 50,
+    "atr_length": 50,
+    "inner_multiplier": 3,
+    "outer_multiplier": 4,
+    "reward_risk": 1,
+    "dmi_length": 14,
+    "max_adverse_di_points": 25,
+    "adx_strict_max": 55
+  },
+  "intrabar": "stop-first",
+  "execution": {
+    "channel": "收盘价 EMA50 ± 倍数 × Wilder ATR50。橙轨 3，蓝轨 4。",
+    "long_signal": "空仓时收盘严格低于蓝色下轨触发。此后首根收涨且收盘严格高于当根橙色下轨的K线为多单关键K。",
+    "short_signal": "空仓时收盘严格高于蓝色上轨触发。此后首根收跌且收盘严格低于当根橙色上轨的K线为空单关键K。",
+    "waiting": "从触发后的下一根K开始找关键K。再次越过同侧蓝轨保留第一次触发。越过反向蓝轨优先改为等待反向关键K。等待不限时。",
+    "entry": "以关键K收盘价模拟入场。只检查后续K线触及止损或止盈。",
+    "stop_target": "取第一次蓝轨触发K至关键K的最低价作为多单止损，最高价作为空单止损，两端都含在内。以收盘进场价至止损的价格距离为1R，止盈按未扣费用的1:1设置。",
+    "exit": "若下一根或之后的K线开盘越过止损，按该开盘价退出。跳空越过止盈按目标价成交。若开盘在保护价之间且该K同时触及两侧，优先止损。",
+    "one_position": true,
+    "entry_on_exit_bar": false,
+    "reinvestment": false,
+    "end_position": "结束时刻排他。期末仓位以最后完整K线的收盘价估值。",
+    "funding_in_main_result": false,
+    "liquidation_included": false,
+    "historical_price_precision": "保留 TRX 原始 OHLC，回测价格单位 0.00001 USDT，与保存的合约规格一致。"
+  },
+  "user_sizing_interpretation": "沿用同名模拟任务，本金 10,000 USDT，每笔固定保证金 400 USDT，10 倍杠杆，目标名义金额 4,000 USDT。单边费率 0.05%，滑点设为零，数量按步长向下取整。",
+  "filters_snapshot": "data/market-filters.json",
+  "quantity_unit": "TRX",
+  "requested_start": "2016-12-11T00:00:00+00:00",
+  "contract_onboard_at": "2020-01-15T08:05:00+00:00",
+  "coverage_note": "目标为最近 10 年。币安 TRXUSDT 永续于 2020-01-15 08:05 UTC 上线，从 09:00 UTC 的首根完整 K 线起取 744 根 K 线预热。正式回测共 59,775 根 1 小时 K 线。",
+  "task_name": "TRXUSDT-50/3/4-25DI-55ADX",
+  "historical_execution_limitations": "使用 1 小时 K 线以关键 K 收盘模拟入场。历史资金费、标记价格强平、盘口深度、部分成交和实盘账户风控均未纳入。"
+}

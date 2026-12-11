@@ -25,12 +25,26 @@ class WatchdogTests(unittest.TestCase):
         self.watchdog.poll(11000)
         self.watchdog.poll(12000)
         self.assertEqual(len(self.messages), 1)
-        self.assertIn("心跳超时", self.messages[0])
+        self.assertEqual(self.messages[0].splitlines(), [
+            "🔴 实盘交易告警 · 实盘执行器心跳超时",
+            "",
+            "环境：币安合约测试环境",
+            "最后心跳（北京时间）：1970-01-01 08:00:01",
+            "处理建议：到币安核对持仓和止盈止损委托。",
+            "告警时间（北京时间）：1970-01-01 08:00:11",
+        ])
         self.health["heartbeat_ms"] = 13000
         self.watchdog.poll(13000)
         self.watchdog.poll(14000)
         self.assertEqual(len(self.messages), 2)
-        self.assertIn("心跳恢复", self.messages[1])
+        self.assertEqual(self.messages[1].splitlines(), [
+            "✅ 实盘执行器心跳恢复",
+            "",
+            "环境：币安合约测试环境",
+            "最近心跳（北京时间）：1970-01-01 08:00:13",
+            "说明：订单、仓位与开仓状态以平台对账结果为准。",
+            "恢复时间（北京时间）：1970-01-01 08:00:13",
+        ])
 
     def test_host_outage_waits_for_timeout_and_retries_failed_delivery(self):
         attempts = []

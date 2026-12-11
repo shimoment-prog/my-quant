@@ -6,7 +6,7 @@ import hmac
 import json
 import re
 import time
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -82,6 +82,19 @@ def _side(side):
     if side not in ("BUY", "SELL"):
         raise ExchangeError("币安下单方向必须为 BUY 或 SELL")
     return side
+
+
+def _position_side(position_side):
+    if position_side not in ("BOTH", "LONG", "SHORT"):
+        raise ExchangeError("币安持仓方向必须为 BOTH、LONG 或 SHORT")
+    return position_side
+
+
+def _closing_position_side(side, position_side):
+    position_side = _position_side(position_side)
+    if (position_side, side) in (("LONG", "BUY"), ("SHORT", "SELL")):
+        raise ExchangeError("币安平仓委托方向与双向持仓方向不一致")
+    return position_side
 
 
 def _amount(value, name):
@@ -221,21 +234,39 @@ class BinanceExecution:
                 return row
         raise ExchangeError("币安响应缺少请求的合约")
 
-    def position(self, symbol):
+    def positions(self, symbol):
         symbol = _normalize_symbol(symbol)
         rows = self._request("GET", "/fapi/v3/positionRisk", {"symbol": symbol},
                              response_type=list, weight=5)
-        # V3 omits symbols with no position or open orders. Hedge rows must never
-        # be collapsed to one signed quantity for the one-way execution service.
-        if not rows:
-            return {"symbol": symbol, "positionSide": "BOTH", "positionAmt": "0",
-                    "liquidationPrice": "0", "entryPrice": "0"}
-        if len(rows) != 1:
-            raise ExchangeError("币安合约返回多个持仓方向")
-        row = self._find_symbol(rows, symbol)
-        if row.get("positionSide") != "BOTH" or not {"positionAmt", "liquidationPrice"} <= row.keys():
-            raise ExchangeError("币安单向持仓响应无效")
-        return row
+        positions = {}
+        for row in rows:
+            if not isinstance(row, dict) or row.get("symbol") != symbol or "liquidationPrice" not in row:
+                raise ExchangeError("币安持仓响应无效")
+            direction = _position_side(row.get("positionSide"))
+            try:
+                amount = Decimal(str(row["positionAmt"]))
+            except (KeyError, InvalidOperation):
+                raise ExchangeError("币安持仓数量无效") from None
+            if (not amount.is_finite() or (direction == "LONG" and amount < 0)
+                    or (direction == "SHORT" and amount > 0)):
+                raise ExchangeError("币安持仓数量与方向不一致")
+            if direction in positions:
+                raise ExchangeError("币安合约返回了重复的持仓方向")
+            positions[direction] = row
+        if "BOTH" in positions and len(positions) > 1:
+            raise ExchangeError("币安合约持仓模式响应不一致")
+        return positions
+
+    def position(self, symbol, *, position_side=None):
+        direction = "BOTH" if position_side is None else _position_side(position_side)
+        positions = self.positions(symbol)
+        if positions and ("BOTH" in positions) != (direction == "BOTH"):
+            raise ExchangeError("币安合约持仓与请求的持仓模式不一致")
+        # V3 can omit either side when it has no position and no open orders.
+        return positions.get(direction) or {
+            "symbol": _normalize_symbol(symbol), "positionSide": direction, "positionAmt": "0",
+            "liquidationPrice": "0", "entryPrice": "0",
+        }
 
     def brackets(self, symbol):
         symbol = _normalize_symbol(symbol)
@@ -388,15 +419,18 @@ class BinanceExecution:
         if high < low:
             raise ExchangeError("币安标记价格 K 线的区间无效")
 
-    def ioc(self, symbol, side, qty, price, client_id):
-        return self._request("POST", "/fapi/v1/order", {
+    def ioc(self, symbol, side, qty, price, client_id, *, position_side=None):
+        params = {
             "symbol": _normalize_symbol(symbol), "side": _side(side),
             "type": "LIMIT", "timeInForce": "IOC", "quantity": _amount(qty, "数量"),
             "price": _amount(price, "价格"), "newClientOrderId": _client_id(client_id),
             "newOrderRespType": "RESULT",
-        })
+        }
+        if position_side is not None and _position_side(position_side) != "BOTH":
+            params["positionSide"] = position_side
+        return self._request("POST", "/fapi/v1/order", params)
 
-    def protect(self, symbol, side, qty, trigger, kind, client_id):
+    def protect(self, symbol, side, qty, trigger, kind, client_id, *, position_side=None):
         if kind not in ("STOP_MARKET", "TAKE_PROFIT_MARKET"):
             raise ExchangeError("币安保护单类型无效")
         params = {
@@ -404,10 +438,15 @@ class BinanceExecution:
             "type": kind, "triggerPrice": _amount(trigger, "触发价"),
             "workingType": "MARK_PRICE", "clientAlgoId": _client_id(client_id),
         }
+        hedge = position_side is not None and _closing_position_side(side, position_side) != "BOTH"
+        if hedge:
+            params["positionSide"] = position_side
         if qty is None:
             params["closePosition"] = "true"
         else:
-            params.update(quantity=_amount(qty, "数量"), reduceOnly="true")
+            params["quantity"] = _amount(qty, "数量")
+            if not hedge:
+                params["reduceOnly"] = "true"
         return self._request("POST", "/fapi/v1/algoOrder", params)
 
     def cancel_algo(self, symbol, client_id):
@@ -415,9 +454,14 @@ class BinanceExecution:
         _normalize_symbol(symbol)
         return self._request("DELETE", "/fapi/v1/algoOrder", {"clientAlgoId": _client_id(client_id)})
 
-    def reduce_market(self, symbol, side, qty, client_id):
-        return self._request("POST", "/fapi/v1/order", {
+    def reduce_market(self, symbol, side, qty, client_id, *, position_side=None):
+        params = {
             "symbol": _normalize_symbol(symbol), "side": _side(side),
-            "type": "MARKET", "quantity": _amount(qty, "数量"), "reduceOnly": "true",
+            "type": "MARKET", "quantity": _amount(qty, "数量"),
             "newClientOrderId": _client_id(client_id), "newOrderRespType": "RESULT",
-        })
+        }
+        if position_side is not None and _closing_position_side(side, position_side) != "BOTH":
+            params["positionSide"] = position_side
+        else:
+            params["reduceOnly"] = "true"
+        return self._request("POST", "/fapi/v1/order", params)

@@ -14,7 +14,7 @@ from .engine import (CODE_STRATEGY_ID, KELTNER_DEFAULTS, KELTNER_STRATEGY_ID,
                      INTERVAL_MS, PaperEngine, validate_config, validate_manual, validate_task_name)
 from .market import BinancePublicClient, MarketFeed, MarketDataError
 from .replay import replay, apply_control
-from .wecom import SIGNAL_TTL_MS, WeComError, entry_message, send_message, validate_webhook
+from .wecom import WeComError, entry_message, entry_signal_expiry_ms, send_message, validate_webhook
 
 LOGGER = logging.getLogger(__name__)
 
@@ -316,7 +316,7 @@ class Manager:
                     webhook = self.wecom_webhook
             signal_time = event["data"]["signal_time_ms"]
             event_data = {"signal_time_ms": signal_time}
-            if now_ms() >= signal_time + SIGNAL_TTL_MS:
+            if now_ms() >= entry_signal_expiry_ms(task, signal_time):
                 result = self._event("wecom_expired", "开仓信号已过期，未发送", event_data)
             else:
                 try:

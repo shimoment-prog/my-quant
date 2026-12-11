@@ -1,4 +1,4 @@
-"""Send paper-trading signals to the configured WeCom group robot."""
+"""Format and send trading notifications to WeCom group robots."""
 
 import json
 import math
@@ -8,8 +8,10 @@ from decimal import Decimal
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from .engine import INTERVAL_MS
 
-SIGNAL_TTL_MS = 60_000
+
+QUOTE_MAX_OFFSET_MS = 60_000
 MAX_TEXT_BYTES = 2048
 BEIJING = timezone(timedelta(hours=8))
 WEBHOOK = re.compile(
@@ -56,19 +58,23 @@ def send_message(webhook: str, text: str) -> None:
         raise WeComError(f"企业微信拒绝消息，错误码 {code}")
 
 
-def _price(value, minimum_places=0):
+def _price(value, minimum_places=0, *, grouped=False):
     decimal = Decimal(str(value)).normalize()
     places = max(minimum_places, -decimal.as_tuple().exponent)
-    return format(decimal, f".{places}f")
+    grouping = "," if grouped else ""
+    return format(decimal, f"{grouping}.{places}f")
 
 
-def _format_beijing(stamp):
-    return datetime.fromtimestamp(stamp / 1000, BEIJING).strftime("%H:%M:%S")
+def entry_signal_expiry_ms(task, signal_time_ms):
+    return signal_time_ms + INTERVAL_MS[task["interval"]]
 
 
 def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_size=None):
     signal = event["data"]
     stamp = signal["signal_time_ms"]
+    confirmed = datetime.fromtimestamp(stamp / 1000, BEIJING)
+    expires = datetime.fromtimestamp(entry_signal_expiry_ms(task, stamp) / 1000, BEIJING)
+    expiry_format = "%H:%M:%S" if expires.date() == confirmed.date() else "%Y-%m-%d %H:%M:%S"
     side = "🟢 做多" if signal["side"] in (1, "long") else "🔴 做空"
     account = task["config"]["account"]
     sizing = "开仓保证金" if account["sizing"] == "margin" else "开仓名义金额"
@@ -77,7 +83,7 @@ def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_
     period = interval[:-1] + {"m": "分钟", "h": "小时", "d": "天"}[interval[-1]]
     price_places = -Decimal(str(tick_size)).normalize().as_tuple().exponent if tick_size else 0
     current_price = "暂不可用"
-    if (isinstance(latest_quote_ms, (int, float)) and abs(latest_quote_ms - stamp) <= SIGNAL_TTL_MS
+    if (isinstance(latest_quote_ms, (int, float)) and abs(latest_quote_ms - stamp) <= QUOTE_MAX_OFFSET_MS
             and isinstance(latest_price, (int, float)) and math.isfinite(latest_price) and latest_price > 0):
         current_price = _price(latest_price, price_places)
     lines = [
@@ -101,10 +107,136 @@ def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_
         f"{sizing}：{_price(account['order_amount'])} USDT",
         f"杠杆：{_price(account['leverage'])}倍",
         "",
-        f"信号确认：{_format_beijing(stamp)}",
-        f"有效至：{_format_beijing(stamp + SIGNAL_TTL_MS)}",
+        f"信号确认：{confirmed:%H:%M:%S}",
+        f"有效至：{expires:{expiry_format}}",
     ))
     text = "\n".join(lines)
     if len(text.encode("utf-8")) > MAX_TEXT_BYTES:
         raise WeComError("模拟开仓信号超过企业微信的消息长度限制")
     return text
+
+
+def live_environment_name(environment):
+    return {"production": "币安正式子账户", "live": "币安正式子账户",
+            "demo": "币安合约测试环境"}.get(environment, "未知")
+
+
+def live_trade_message(environment, event_type, task, details):
+    opened = event_type != "closed"
+    environment_name = live_environment_name(environment)
+    symbol = task.get("symbol", "—")
+    asset = symbol.removesuffix("USDT")
+    side = {"long": "🟢 做多" if opened else "🟢 多单",
+            "short": "🔴 做空" if opened else "🔴 空单"}.get(details.get("side"), "—")
+
+    def price(key):
+        value = details.get(key)
+        return _price(value, 2, grouped=True) if value is not None else "—"
+
+    def stamp(key):
+        value = details.get(key)
+        return datetime.fromtimestamp(value / 1000, BEIJING).strftime("%H:%M:%S") if value is not None else "—"
+
+    def usdt(key, unavailable="暂不可用", *, signed=False):
+        value = details.get(key)
+        spec = "+,.2f" if signed else ",.2f"
+        return f"{Decimal(str(value)):{spec}} USDT" if value is not None else unavailable
+
+    quantity = details.get("exact_quantity", details.get("quantity"))
+    quantity_text = f"{Decimal(str(quantity)):f} {asset}" if quantity is not None else "—"
+    name = " ".join(task.get("name", "—").splitlines())
+    lines = [
+        "😊 实盘交易开仓提醒" if opened else "✅ 实盘交易平仓提醒",
+        "",
+        f"环境：{environment_name}",
+        f"任务：{name}",
+        f"方向：{side}",
+        f"品种：{symbol}",
+    ]
+    if opened:
+        interval = task.get("interval")
+        period = interval[:-1] + {"m": "分钟", "h": "小时", "d": "天"}[interval[-1]] if interval else "—"
+        protection_status = "✅ 已确认" if event_type == "protection_confirmed" else "🟡 待确认"
+        leverage = details.get("leverage")
+        leverage_text = f"{leverage}倍" if leverage is not None else "—"
+        if details.get("margin_mode"):
+            leverage_text += f" · {details['margin_mode']}"
+        lines.extend((
+            f"周期：{period}",
+            "",
+            f"进场参考价：{price('entry_reference')}",
+            f"实际成交均价：{price('entry_fill')}",
+            f"成交数量：{quantity_text}",
+            f"止损触发价：{price('stop')}",
+            f"止盈触发价：{price('target')}",
+            f"保护单：{protection_status}",
+            "",
+            f"开仓保证金设置：{usdt('margin')}",
+            f"杠杆：{leverage_text}",
+            f"开仓后账户资金总额：{usdt('account_equity')}",
+            f"成交时间：{stamp('entry_time_ms')}",
+        ))
+    else:
+        lines.extend((
+            "",
+            f"开仓均价：{price('entry_fill')}",
+            f"平仓均价：{price('exit_fill')}",
+            f"平仓数量：{quantity_text}",
+            f"本单净盈亏：{usdt('net_pnl', '无法完整核算', signed=True)}",
+            f"平仓后账户资金总额：{usdt('account_equity')}",
+            "",
+            f"开仓时间：{stamp('entry_time_ms')}",
+            f"平仓时间：{stamp('exit_time_ms')}",
+        ))
+    return "\n".join(lines)
+
+
+LIVE_ALERTS = {
+    "rejected": ("🟡", "开仓被拒", "查看拒单原因，核对任务设置和账户风控。"),
+    "order_uncertain": ("🟠", "开仓委托结果待核对", "到币安核对原委托、成交记录和仓位。"),
+    "blocked": ("🟠", "任务待核对", "按提示核对任务配置、币安仓位或委托。"),
+    "protection_failed": ("🔴", "保护单异常", "到币安核对仓位和止盈止损委托。"),
+    "protection_missing": ("🔴", "保护单异常", "到币安核对仓位和止盈止损委托。"),
+    "close_uncertain": ("🔴", "平仓委托异常", "到币安核对原平仓委托和当前仓位。"),
+    "close_failed": ("🔴", "平仓委托异常", "到币安核对仓位和现有委托，再决定是否重试。"),
+    "residual": ("🔴", "平仓后仍有剩余仓位", "到币安核对剩余仓位和止盈止损委托。"),
+    "emergency_close": ("🔴", "应急平仓委托异常", "到币安核对剩余仓位和止盈止损委托。"),
+    "connection": ("🔴", "交易连接异常", "到币安核对仓位和止盈止损委托。"),
+    "connection_recovered": ("✅", "交易连接已恢复并完成对账", None),
+    "wecom_test": ("✅", "企微机器人已连通", None),
+}
+
+
+def live_event_message(environment, event_type, message, time_ms, task, details):
+    if event_type == "connection" and message.startswith("交易连接已恢复"):
+        event_type = "connection_recovered"
+    elif event_type == "residual" and message.startswith("应急平仓委托异常"):
+        event_type = "emergency_close"
+    icon, title, action = LIVE_ALERTS.get(event_type, ("🟠", "执行事件待核对", None))
+    is_notice = icon == "✅"
+    category = "通知" if is_notice else "告警"
+    lines = [f"{icon} 实盘交易{category} · {title}", "", f"环境：{live_environment_name(environment)}"]
+    symbol = task.get("symbol")
+    if task:
+        name = " ".join(task["name"].splitlines())
+        lines.extend((f"任务：{name}", f"品种：{symbol}"))
+    side = {"long": "🟢 多单", "short": "🔴 空单"}.get(details.get("side"))
+    if side:
+        lines.append(f"方向：{side}")
+    lines.append("")
+    if event_type == "residual" and details.get("quantity") is not None:
+        quantity = _price(details["quantity"], grouped=True)
+        asset = f" {symbol.removesuffix('USDT')}" if symbol else ""
+        lines.append(f"剩余仓位：{quantity}{asset}")
+    if message and message != title and not message.startswith(title + "，请"):
+        summary = " ".join(message.splitlines())[:140]
+        label = "原因" if event_type == "rejected" else "情况"
+        lines.append(f"{label}：{summary}")
+    if details.get("detail"):
+        reason = " ".join(str(details["detail"]).splitlines())[:180]
+        lines.append(f"原因：{reason}")
+    if action:
+        lines.append(f"处理建议：{action}")
+    stamp = datetime.fromtimestamp(time_ms / 1000, BEIJING)
+    lines.append(f"{category}时间：{stamp:%Y-%m-%d %H:%M:%S}")
+    return "\n".join(lines)

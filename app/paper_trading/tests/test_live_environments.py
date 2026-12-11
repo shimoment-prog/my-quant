@@ -108,6 +108,22 @@ class LiveEnvironmentTests(unittest.TestCase):
         self.assertEqual(production["limits"]["max_notional"], 9000)
         self.assertEqual(self.request("?environment=demo")["limits"]["max_notional"], 4000)
 
+    def test_live_lifecycle_routes_use_the_selected_environment(self):
+        self.set_handler()
+        draft = self.request("/tasks?environment=production", method="POST", status=201,
+                             body={"source_task_id": "paper-eth", **RISK})
+        path = "/tasks/" + draft["id"]
+        for action in ("stop", "close", "archive", "restore"):
+            with self.subTest(action=action):
+                self.request(f"{path}/{action}?environment=demo", method="POST", status=404)
+                self.request(f"{path}/{action}?environment=production", method="POST", body={},
+                             origin="https://example.com", status=403)
+                self.request(f"{path}/{action}?environment=production", method="POST", body={}, status=400)
+        self.request(path + "?environment=demo", method="DELETE", status=404)
+        deleted = self.request(path + "?environment=production", method="DELETE")
+        self.assertEqual(deleted, {"deleted": True})
+        self.request(path + "?environment=production", status=404)
+
     def test_environment_query_validation_and_current_aggregate_connection(self):
         self.set_handler()
         for query in ("environment=", "environment=other", "environment=demo&environment=demo",
@@ -214,6 +230,10 @@ class LiveEnvironmentTests(unittest.TestCase):
             self.request(test_path + "?environment=demo", method="POST", body={})
             self.request(test_path + "?environment=production", method="POST", body={})
         self.assertEqual([call.args[0] for call in send.call_args_list], [DEMO_WEBHOOK, PRODUCTION_WEBHOOK])
+        for call, label in zip(send.call_args_list, ("币安合约测试环境", "币安正式子账户")):
+            self.assertEqual(call.args[1].splitlines()[:3], [
+                "✅ 实盘交易通知 · 企微机器人已连通", "", f"环境：{label}",
+            ])
         self.assertEqual(self.paper_store.read_wecom_webhook(), PAPER_WEBHOOK)
         for environment, webhook, service in (("demo", DEMO_WEBHOOK, self.demo),
                                               ("production", PRODUCTION_WEBHOOK, self.production)):
@@ -221,13 +241,21 @@ class LiveEnvironmentTests(unittest.TestCase):
             reopened = self.service(environment)
             self.assertEqual(reopened.wecom_webhook, webhook)
             self.assertEqual(reopened.wecom_webhook_path.stat().st_mode & 0o777, 0o600)
+            restored = environment == "production"
+            message = "交易连接已恢复并完成本轮对账" if restored else "交易连接异常，检查币安仓位与保护单"
+            details = {} if restored else {"detail": "币安请求失败"}
             with service.lock, service.db:
-                service._journal(None, "fixture", "待发送事件", notify=True)
+                service._journal(None, "connection", message, details, notify=True)
             with patch.object(service.closed, "is_set", side_effect=(False, True)), \
                  patch.object(service.closed, "wait"), patch("app.paper_trading.backend.live.send_message") as send:
                 service._deliver()
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], webhook)
+            if restored:
+                self.assertIn("✅ 实盘交易通知 · 交易连接已恢复并完成对账", send.call_args.args[1])
+            else:
+                self.assertIn("🔴 实盘交易告警 · 交易连接异常", send.call_args.args[1])
+                self.assertIn("原因：币安请求失败", send.call_args.args[1])
 
     def test_startup_credentials_and_production_gate(self):
         self.production.start()

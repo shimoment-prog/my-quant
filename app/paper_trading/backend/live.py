@@ -21,11 +21,16 @@ from .engine import KELTNER_STRATEGY_ID
 from .live_credentials import CredentialVault
 from .live_signals import LiveSignals
 from .service import now_ms, numeric_candle
-from .wecom import send_message, validate_webhook, WeComError
+from .wecom import live_event_message, live_trade_message, send_message, validate_webhook, WeComError
 
 BEIJING = timezone(timedelta(hours=8))
 HOUR_MS = 3_600_000
 PROTECTION_TIMEOUT_MS = 8_000
+FLAT_CONNECTION_ALERT_MS = 90_000
+POSITION_MODE_REFRESH_MS = 30_000
+HEDGE_SIDES = {"LONG", "SHORT"}
+INACTIVE_TASKS = {"draft", "stopped", "archived"}
+FINISHING_TASKS = {"stopping", "closing"}
 TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
 RISK_FIELDS = {
     "margin": (0.01, 1_000_000),
@@ -34,8 +39,12 @@ RISK_FIELDS = {
     "max_loss": (0.01, 1_000_000),
     "signal_ttl_seconds": (1, 3600),
 }
+MARGIN_MODES = {"ISOLATED": "逐仓", "CROSSED": "全仓"}
+DEFAULT_MARGIN_MODE = "ISOLATED"
+CROSS_ACCOUNT_FIELDS = ("availableBalance", "totalCrossWalletBalance", "totalCrossUnPnl", "totalMaintMargin")
 LOGGER = logging.getLogger(__name__)
 ENVIRONMENTS = ("demo", "production")
+TRADE_NOTICES = {"entry_filled", "protection_confirmed", "closed"}
 
 
 class EntryRejected(ValueError):
@@ -67,6 +76,43 @@ def bounded_fields(payload, spec, saved=None):
     return values
 
 
+def margin_settings(config):
+    mode = config.get("margin_mode", DEFAULT_MARGIN_MODE)
+    return mode, config.get("auto_add_margin", False) if mode == "ISOLATED" else False
+
+
+def opening_notice_details(trade):
+    fields = ("side", "quantity", "entry_reference", "entry_fill", "stop", "target", "leverage", "entry_time_ms")
+    return {
+        "trade_id": trade["id"],
+        **{field: trade[field] for field in fields},
+        "exact_quantity": trade.get("exact_quantity", trade["quantity"]),
+        "margin": trade.get("margin"),
+        "margin_mode": MARGIN_MODES.get(trade.get("margin_mode")),
+    }
+
+
+def usdt_asset(account):
+    assets = account.get("assets")
+    if isinstance(assets, list):
+        for asset in assets:
+            if isinstance(asset, dict) and asset.get("asset") == "USDT":
+                return asset
+    raise ValueError("未查到 U 本位账户余额")
+
+
+def entry_config(payload, saved=None):
+    config = bounded_fields(payload, RISK_FIELDS, saved)
+    margin_mode = payload.get("margin_mode", config.get("margin_mode", DEFAULT_MARGIN_MODE))
+    if not isinstance(margin_mode, str) or margin_mode not in MARGIN_MODES:
+        raise ValueError("保证金模式请选择逐仓或全仓")
+    auto_add_margin = payload.get("auto_add_margin", config.get("auto_add_margin", False))
+    if type(auto_add_margin) is not bool:
+        raise ValueError("自动追加保证金请选择开启或关闭")
+    config.update(margin_mode=margin_mode, auto_add_margin=auto_add_margin if margin_mode == "ISOLATED" else False)
+    return config
+
+
 class LiveService:
     def __init__(self, runtime, paper_service, *, environment=None, exchange=None, clock=now_ms, vault=None):
         self.paper = paper_service
@@ -93,6 +139,12 @@ class LiveService:
         self.notifier = None
         self.account = None
         self.connected = None
+        self.last_account_exposed = None
+        self.connection_failed_since_ms = None
+        self.connection_alerted = False
+        self.hedge_mode = None
+        self.position_mode_checked_ms = None
+        self.account_positions = {}
         self.heartbeat_ms = None
         self.series = {}
         self.contracts = {}
@@ -292,8 +344,8 @@ class LiveService:
             webhook = self.wecom_webhook
         if not webhook:
             raise ValueError("请先配置企业微信 Webhook")
-        environment_label = "正式子账户" if self.environment == "production" else "合约测试"
-        send_message(webhook, f"实盘交易提醒 · {environment_label}\n企业微信消息推送已连通。")
+        message = live_event_message(self.environment, "wecom_test", "", self.clock(), {}, {})
+        send_message(webhook, message)
         return {"sent": True}
 
     def _setting(self, key, value):
@@ -310,12 +362,19 @@ class LiveService:
                 self._journal(task["id"], *event)
 
     def _journal(self, task_id, kind, message, data=None, notify=False):
+        task = self.tasks.get(task_id) if notify and kind not in TRADE_NOTICES else None
+        if task:
+            context = task.get("trade") or task.get("signal") or {}
+            if context.get("side"):
+                data = {"side": context["side"], **(data or {})}
         self.db.execute(
             "INSERT INTO events(task_id,time_ms,type,message,data,delivery) VALUES (?,?,?,?,?,?)",
             (task_id, self.clock(), kind, message, json.dumps(data or {}, ensure_ascii=False),
              "pending" if notify else None))
 
     def _state(self, task, status, message, kind=None, data=None, notify=False):
+        if task.get("control") in FINISHING_TASKS and status != task["control"]:
+            status = task["control"]
         previous = task["status"], task.get("message")
         task.update(status=status, message=message)
         if (status, message) != previous or kind:
@@ -332,16 +391,22 @@ class LiveService:
 
     def _public(self, task):
         fields = ("id", "source_task_id", "name", "symbol", "interval", "status", "config", "position",
-                  "signal", "message", "updated_ms", "strategy")
+                  "signal", "message", "updated_ms", "strategy", "control")
         membership = self.db.execute("SELECT folder_id FROM task_folder_memberships WHERE task_id=?",
                                      (task["id"],)).fetchone()
+        trade = task.get("trade") or {}
+        manual_close = trade.get("manual_close") or {}
         return {**{key: copy.deepcopy(task.get(key)) for key in fields},
-                "folder_id": membership["folder_id"] if membership else None}
+                "folder_id": membership["folder_id"] if membership else None,
+                "has_open_trade": bool(trade),
+                "has_pending_order": bool(task.get("order") or manual_close and not manual_close.get("final")),
+                "can_retry_close": bool(task.get("control") == "closing" and manual_close.get("retryable"))}
 
     def snapshot(self):
         with self.lock:
             return {
                 "environment": self.environment, "configured": self.exchange is not None, "enabled": self.enabled,
+                "position_mode": ("hedge" if self.hedge_mode else "one_way") if self.hedge_mode is not None else None,
                 "paused": self.settings.get("paused", False), "account": copy.deepcopy(self.account),
                 "limits": self.settings.get("limits", {"max_notional": None, "daily_loss": None}),
                 "connected": self.connected, "message": self.connection_message,
@@ -395,7 +460,10 @@ class LiveService:
         with self.lock:
             task = self._get(identifier)
             signal_engine = self.series.get(identifier)
-            chart = signal_engine.chart() if signal_engine else {"candles": [], "indicators": []}
+            if signal_engine:
+                chart = signal_engine.chart()
+            else:
+                chart = LiveSignals.saved_chart(task.get("checkpoint"))
             events = self.db.execute("SELECT * FROM events WHERE task_id=? OR task_id IS NULL ORDER BY id DESC LIMIT 150",
                                      (identifier,))
             return {
@@ -416,7 +484,7 @@ class LiveService:
         strategy = source_config["strategy"]
         if source.get("status") == "draft" or source["interval"] != "1h" or strategy["id"] != KELTNER_STRATEGY_ID:
             raise ValueError("首版支持已启动过的 1 小时双肯特纳通道 + DMI 模拟任务")
-        config = bounded_fields(payload, RISK_FIELDS)
+        config = entry_config(payload)
         with self.lock:
             task = {
                 "id": uuid.uuid4().hex, "source_task_id": source_id, "name": source["name"],
@@ -432,9 +500,30 @@ class LiveService:
         with self.lock:
             task = self._get(identifier)
             effective = task["config"]
-            task["config"] = bounded_fields(payload, RISK_FIELDS, effective)
+            config = entry_config(payload, effective)
+            if margin_settings(config) != margin_settings(effective):
+                if task["control"] not in {"draft", "paused", "blocked", "stopped"} or any(
+                    task.get(field) for field in ("position", "trade", "order")
+                ):
+                    raise ValueError("请先暂停任务并核对本任务的仓位和订单已清空，再调整保证金设置")
+                task.update(signal=None, validated=False)
+                if task["status"] == "blocked":
+                    task["message"] = "保证金设置已保存，恢复后重新核对币安设置"
+            task["config"] = config
             self._save(task, ("config", "已保存开仓配置，下一个信号使用新参数", None, False))
             return self._public(task)
+
+    def delete_task(self, identifier):
+        with self.lock:
+            task = self._get(identifier)
+            if task["control"] != "draft" or any(task.get(key) for key in ("order", "trade", "position", "trades")):
+                raise ValueError("只有空草稿可以删除，已启动的任务请停止后归档")
+            with self.db:
+                self.db.execute("DELETE FROM events WHERE task_id=?", (identifier,))
+                self.db.execute("DELETE FROM jobs WHERE id=?", (identifier,))
+            del self.tasks[identifier]
+            self.series.pop(identifier, None)
+        return {"deleted": True}
 
     def set_limits(self, payload):
         limits = bounded_fields(payload, {"max_notional": (0.01, 1_000_000_000), "daily_loss": (0.01, 1_000_000_000)})
@@ -467,28 +556,98 @@ class LiveService:
                     raise ValueError(self.connection_message or "请先在服务端配置币安交易连接")
                 if not self.settings.get("limits"):
                     raise ValueError("请先保存账户总敞口与日亏损上限")
-                if (action == "start" and previous != "draft") or (action == "resume" and previous == "draft"):
+                if (action == "start" and previous != "draft") or (
+                    action == "resume" and previous not in {"paused", "takeover", "blocked", "stopped", "running"}
+                ):
                     raise ValueError("当前状态不支持此操作")
                 if previous == "running":
                     raise ValueError("任务正在运行")
-                if any(other["id"] != identifier and other["symbol"] == task["symbol"]
-                       and other["control"] != "draft" for other in self.tasks.values()):
-                    raise ValueError("同一合约已经绑定一个实盘任务")
+                others = self._same_symbol_tasks(task)
+                if others:
+                    try:
+                        hedge = self._read_hedge_mode()
+                    except ExchangeError as exc:
+                        raise ValueError("暂时无法确认币安持仓模式，请重试") from exc
+                    if not hedge:
+                        raise ValueError("单向持仓下，同一合约只能运行一个实盘任务")
+                    if any(other["config"]["leverage"] != task["config"]["leverage"] for other in others):
+                        raise ValueError("同一合约的多空仓位共用杠杆，请将任务配置为相同倍数")
+                    if any(margin_settings(other["config"]) != margin_settings(task["config"]) for other in others):
+                        raise ValueError("同一合约的多空任务须使用相同保证金设置")
                 task.update(control="running", entry_after_ms=self.clock(), recheck_takeover=previous == "takeover",
                             validated=False)
                 self._state(task, "recovering", "等待币安核对")
             elif action in {"pause", "takeover"}:
-                if previous == "draft":
-                    raise ValueError("先启动任务")
+                if previous in INACTIVE_TASKS or previous in FINISHING_TASKS:
+                    raise ValueError("当前状态不支持此操作")
                 if previous == "takeover" and action == "pause":
                     raise ValueError("任务处于人工接管")
                 task["control"] = "paused" if action == "pause" else "takeover"
                 if not task.get("order"):
                     task["signal"] = None
                 self._state(task, task["control"], "已暂停新开仓" if action == "pause" else "人工管理仓位及保护单")
+            elif action in {"stop", "close"}:
+                self._request_task_finish(task, action)
+            elif action == "archive" and previous == "stopped":
+                task["control"] = "archived"
+                self._state(task, "archived", "任务已归档")
+            elif action == "restore" and previous == "archived":
+                task["control"] = "stopped"
+                self._state(task, "stopped", "已从归档恢复")
             else:
                 raise ValueError("不支持的实盘任务操作")
             return self._public(task)
+
+    def _request_task_finish(self, task, action):
+        previous = task["control"]
+        if previous in INACTIVE_TASKS:
+            raise ValueError("当前状态不支持此操作")
+        if action == "stop" and previous in FINISHING_TASKS:
+            return
+        if action == "close":
+            trade = task.get("trade")
+            if not trade and not task.get("order"):
+                raise ValueError("该任务没有可核对的仓位或开仓委托")
+            if previous == "closing":
+                attempt = (trade or {}).get("manual_close") or {}
+                if not attempt.get("retryable"):
+                    return
+                del trade["manual_close"]
+        task["control"] = "closing" if action == "close" else "stopping"
+        task.pop("recheck_takeover", None)
+        if not task.get("order"):
+            task["signal"] = None
+        message = ("等待币安核对仓位并提交市价平仓" if action == "close"
+                   else "已停止新开仓，等待持仓和委托全部退出")
+        self._state(task, task["control"], message, "close_requested" if action == "close" else "stop_requested")
+
+    def _same_symbol_tasks(self, task):
+        return [
+            other for other in self.tasks.values()
+            if other["id"] != task["id"] and other["symbol"] == task["symbol"] and other["control"] not in INACTIVE_TASKS
+        ]
+
+    def _read_hedge_mode(self):
+        now = self.clock()
+        if self.position_mode_checked_ms is None or now - self.position_mode_checked_ms >= POSITION_MODE_REFRESH_MS:
+            self.hedge_mode = self.exchange.position_mode()
+            self.position_mode_checked_ms = now
+        return self.hedge_mode
+
+    @staticmethod
+    def _owned_position_side(task):
+        exposure = task.get("trade") or task.get("order")
+        return exposure.get("position_side", "BOTH") if exposure else None
+
+    @staticmethod
+    def _position_side_args(position_side):
+        return {"position_side": position_side} if position_side in HEDGE_SIDES else {}
+
+    @staticmethod
+    def _orders_for_position_side(orders, position_side):
+        if any(row.get("positionSide") not in HEDGE_SIDES for row in orders):
+            raise ValueError("币安双向订单缺少可核对的持仓方向")
+        return [row for row in orders if row["positionSide"] == position_side]
 
     def _run(self):
         while not self.closed.is_set():
@@ -503,7 +662,7 @@ class LiveService:
         with self.lock:
             if not self.enabled:
                 return
-            jobs = [task for task in self.tasks.values() if task["control"] != "draft"]
+            jobs = [task for task in self.tasks.values() if task["control"] not in INACTIVE_TASKS]
             if not jobs:
                 return
             self._connection_supervised(jobs)
@@ -526,48 +685,90 @@ class LiveService:
                 task_errors.append(str(exc))
                 if task["control"] == "running":
                     self._state(task, "recovering", "对账或行情中断，暂停开仓")
+                elif task["control"] in FINISHING_TASKS:
+                    self._state(task, task["control"], "等待交易连接恢复并完成仓位核对")
             except Exception:
                 task_errors.append("程序处理异常")
                 LOGGER.exception("execution task failed")
                 if task["control"] == "running":
                     self._state(task, "recovering", "程序处理异常，暂停开仓")
-        message = account_error or next(iter(task_errors), "")
-        connected = not bool(message)
-        if message:
-            self.connection_message = message
-        if connected != self.connected:
-            with self.db:
-                if not connected or self.connected is False:
-                    self._journal(None, "connection", "交易连接已恢复并完成本轮对账" if connected else
-                                  "交易连接异常，检查币安仓位与保护单", {"detail": message}, True)
-            self.connected = connected
+        self._record_connection(account_error or next(iter(task_errors), ""), jobs)
+
+    def _record_connection(self, message, jobs):
+        connected = not message
         if connected:
-            self.connection_message = ""
+            if self.connected is False:
+                with self.db:
+                    self._journal(None, "connection", "交易连接已恢复并完成本轮对账",
+                                  notify=self.connection_alerted)
+            self.connection_failed_since_ms = None
+            self.connection_alerted = False
+        else:
+            now = self.clock()
+            first_failure = self.connection_failed_since_ms is None
+            if first_failure:
+                self.connection_failed_since_ms = now
+            exposure = self.last_account_exposed is not False or any(
+                task.get("order") or task.get("trade") or task.get("position") for task in jobs
+            )
+            notify = not self.connection_alerted and (
+                exposure or now - self.connection_failed_since_ms >= FLAT_CONNECTION_ALERT_MS
+            )
+            if first_failure or notify:
+                with self.db:
+                    self._journal(None, "connection", "交易连接异常，检查币安仓位与保护单",
+                                  {"detail": message}, notify)
+            if notify:
+                self.connection_alerted = True
+        self.connected = connected
+        self.connection_message = message
 
     def _account_snapshot(self):
         account = self.exchange.account()
+        if not isinstance(account.get("assets"), list) or not isinstance(account.get("positions"), list):
+            raise ExchangeError("币安 U 本位账户响应无法核对")
+        if self.api_connections[self.environment]["status"] != "available":
+            self._set_api_status(self.environment, "available", "U 本位账户只读连接可用", checked=True)
+        self.account_positions = {
+            (item.get("symbol"), item.get("positionSide", "BOTH")): abs(decimal(item["notional"]))
+            for item in account["positions"]
+        }
+        notional = sum(self.account_positions.values(), Decimal(0))
+        self.last_account_exposed = bool(notional or decimal(account.get("totalOpenOrderInitialMargin", 0)))
         day = datetime.fromtimestamp(self.clock() / 1000, BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         income = self.exchange.income(int(day.timestamp() * 1000))
         relevant = [item for item in income if item["incomeType"] in {"REALIZED_PNL", "COMMISSION", "FUNDING_FEE"}]
         daily = sum((decimal(item["income"]) for item in relevant if item["asset"] == "USDT"), Decimal(0))
         unknown_fee = any(item["asset"] != "USDT" and decimal(item["income"]) for item in relevant)
-        asset = next((item for item in account["assets"] if item["asset"] == "USDT"), None)
-        if asset is None:
-            raise ValueError("未查到 U 本位账户余额")
-        notional = sum((abs(decimal(item["notional"])) for item in account["positions"]), Decimal(0))
+        asset = usdt_asset(account)
         self.account = {
             "available": float(decimal(asset["availableBalance"])),
             "equity": float(decimal(asset["marginBalance"])),
             "notional": float(notional), "daily_pnl": float(daily), "daily_pnl_complete": not unknown_fee,
         }
+        if all(account.get(key) is not None for key in CROSS_ACCOUNT_FIELDS):
+            available, wallet, upnl, maintenance = (decimal(account[key]) for key in CROSS_ACCOUNT_FIELDS)
+            if maintenance < 0:
+                raise ValueError("币安全仓维持保证金无效")
+            self.account["cross"] = {"available": float(available), "equity": float(wallet + upnl),
+                                     "maintenance": float(maintenance)}
         return self.account
 
     def _tick_task(self, task, account):
         symbol = task["symbol"]
-        position = self.exchange.position(symbol)
+        owned_side = self._owned_position_side(task)
+        hedge = owned_side in HEDGE_SIDES if owned_side else self._read_hedge_mode()
+        finishing = task["control"] in FINISHING_TASKS
+        if hedge and owned_side is None:
+            position, orders, algos = {"positionAmt": "0"}, [], []
+        else:
+            position = self.exchange.position(symbol, **self._position_side_args(owned_side))
+            orders = self.exchange.open_orders(symbol)
+            algos = self.exchange.open_algos(symbol)
+            if hedge:
+                orders = self._orders_for_position_side(orders, owned_side)
+                algos = self._orders_for_position_side(algos, owned_side)
         amount = decimal(position["positionAmt"])
-        orders = self.exchange.open_orders(symbol)
-        algos = self.exchange.open_algos(symbol)
         if task["control"] == "takeover":
             self._position_view(task, position, algos)
             self._load_signals(task, self._filters(symbol), allow_entries=False)
@@ -578,9 +779,17 @@ class LiveService:
                 return
         if task.get("trade"):
             if self._manage_position(task, position, orders, algos):
-                self._load_signals(task, self._filters(symbol), allow_entries=False)
+                if not finishing:
+                    self._load_signals(task, self._filters(symbol), allow_entries=False)
                 return
         self._position_view(task, position, algos)
+        if finishing:
+            unassigned = hedge and owned_side is None and self._unassigned_hedge_activity(task)
+            if not (task.get("order") or amount or orders or algos or unassigned):
+                self._complete_stop(task)
+            elif not task.get("order"):
+                self._state(task, task["control"], "发现币安有未归属的仓位或委托，请核对后再结束")
+            return
         if task["control"] == "paused" or self.settings.get("paused"):
             self._state(task, "paused", "已暂停新开仓")
             self._load_signals(task, self._filters(symbol), allow_entries=False)
@@ -602,6 +811,9 @@ class LiveService:
         if account is None:
             self._state(task, "recovering", "账户对账未完成")
             return
+        if not hedge and self._same_symbol_tasks(task):
+            self._block(task, "单向持仓下，同一合约只能运行一个实盘任务")
+            return
         filters = self._filters(symbol)
         if not task.get("validated"):
             if self._symbol_config(task) is None:
@@ -613,11 +825,24 @@ class LiveService:
         signal = task.get("signal")
         if signal:
             try:
-                self._consider_entry(task, signal, filters)
+                self._consider_entry(task, signal, filters, hedge=hedge)
             except EntryRejected as exc:
                 self._discard_signal(task, str(exc), rejected=True)
         else:
             self._state(task, "running", "等待确认收盘信号")
+
+    def _unassigned_hedge_activity(self, task):
+        symbol = task["symbol"]
+        assigned = {self._owned_position_side(other) for other in self._same_symbol_tasks(task)}
+        assigned.discard(None)
+        positions = self.exchange.positions(symbol)
+        return (any(side not in assigned and decimal(row["positionAmt"]) for side, row in positions.items())
+                or any(row.get("positionSide") not in assigned
+                       for row in self.exchange.open_orders(symbol) + self.exchange.open_algos(symbol)))
+
+    def _complete_stop(self, task):
+        task.update(control="stopped", signal=None, validated=False)
+        self._state(task, "stopped", "币安仓位及相关委托已核对，任务已停止")
 
     def _filters(self, symbol):
         if symbol not in self.contracts:
@@ -676,14 +901,14 @@ class LiveService:
         if signal:
             task["signal"] = None
             self._save(task, ("rejected" if rejected else "signal_closed", why,
-                              {"signal_time_ms": signal["close_ms"]}, rejected))
+                              {"signal_time_ms": signal["close_ms"], "side": signal["side"]}, rejected))
 
     def _round_reached_exit(self, signal, mark, history):
         low = min(decimal(signal["stop"]), decimal(signal["target"]))
         high = max(decimal(signal["stop"]), decimal(signal["target"]))
         return not low < mark < high or any(decimal(row[3]) <= low or decimal(row[2]) >= high for row in history)
 
-    def _consider_entry(self, task, signal, filters):
+    def _consider_entry(self, task, signal, filters, *, hedge):
         now = self.clock()
         if now >= signal["expiry_ms"]:
             self._discard_signal(task, "开仓信号已过期")
@@ -702,6 +927,8 @@ class LiveService:
         if not account["daily_pnl_complete"] or account["daily_pnl"] <= -limits["daily_loss"]:
             self._discard_signal(task, "触及账户日亏损上限或损益待核对", rejected=True)
             return
+        position_side = signal["side"].upper() if hedge else "BOTH"
+        other_notional, symbol_occupied = self._check_hedge_entry(task, signal, position_side) if hedge else (Decimal(0), False)
         book = self.exchange.book(symbol)
         stamp = book.get("T", book.get("E"))
         if stamp is None or abs(self.clock() - int(stamp)) > 5_000:
@@ -716,6 +943,8 @@ class LiveService:
             return
         leverage = signal["config"]["leverage"]
         if int(config["leverage"]) != leverage:
+            if symbol_occupied:
+                raise EntryRejected("合约已有仓位或委托，暂不能调整共用杠杆")
             self.exchange.change_leverage(symbol, leverage)
             config = self.exchange.symbol_config(symbol)
             if int(config["leverage"]) != leverage:
@@ -724,15 +953,64 @@ class LiveService:
             # Price may have moved while changing leverage. Refresh on the next cycle.
             return
         worst_price = max(decimal(book["bids"][0][0]), price) if signal["side"] == "short" else price
-        self._check_liquidation(task, signal, worst_price, quantity, config)
+        self._check_liquidation(task, signal, worst_price, quantity, config, other_notional, account)
         if self.clock() >= signal["expiry_ms"] or self.clock() - int(stamp) > 5_000:
             return
-        self._submit_entry(task, signal, quantity, price, budget)
+        self._submit_entry(task, signal, quantity, price, budget, position_side)
+
+    def _check_hedge_entry(self, task, signal, position_side):
+        symbol = task["symbol"]
+        others = self._same_symbol_tasks(task)
+        if any(self._owned_position_side(other) in {position_side, "BOTH"} for other in others):
+            raise EntryRejected("同一合约的该方向已有任务管理")
+        if any(other["config"]["leverage"] != signal["config"]["leverage"] for other in others):
+            raise EntryRejected("同一合约的多空仓位共用杠杆，请统一任务配置")
+        if any(margin_settings(other["config"]) != margin_settings(signal["config"]) for other in others):
+            raise EntryRejected("同一合约的多空任务须使用相同保证金设置")
+
+        positions = self.exchange.positions(symbol)
+        if set(positions) - HEDGE_SIDES:
+            raise ValueError("币安持仓与已确认的双向模式不一致")
+        orders = self.exchange.open_orders(symbol)
+        algos = self.exchange.open_algos(symbol)
+        local_side = positions.get(position_side, {})
+        if (decimal(local_side.get("positionAmt", 0)) or self._orders_for_position_side(orders, position_side)
+                or self._orders_for_position_side(algos, position_side)):
+            raise EntryRejected("币安该方向存在未归属的仓位或委托")
+
+        other_side = "SHORT" if position_side == "LONG" else "LONG"
+        other_position = positions.get(other_side, {})
+        amount = abs(decimal(other_position.get("positionAmt", 0)))
+        other_notional = amount * decimal(other_position["markPrice"]) if amount else Decimal(0)
+        other_owners = [other for other in others if self._owned_position_side(other) == other_side]
+        other_close_side = "SELL" if other_side == "LONG" else "BUY"
+        known_entries = {owner["order"]["id"] for owner in other_owners if owner.get("order")}
+        if any(row["positionSide"] == other_side and row.get("side") != other_close_side
+               and row.get("clientOrderId") not in known_entries for row in orders):
+            raise EntryRejected("反向持仓有未归属的开仓委托，无法核对合约总敞口")
+        if any(row["positionSide"] == other_side and row.get("side") != other_close_side for row in algos):
+            raise EntryRejected("反向持仓有未归属的开仓条件单，无法核对合约总敞口")
+        for owner in other_owners:
+            if owner.get("order"):
+                other_notional += decimal(owner["order"]["budget"])
+            elif owner.get("trade"):
+                trade = owner["trade"]
+                other_notional = max(other_notional, decimal(trade["entry_fill"]) * decimal(trade["exact_quantity"]))
+        return other_notional, bool(amount or orders or algos or other_owners)
 
     def _symbol_config(self, task):
         config = self.exchange.symbol_config(task["symbol"])
-        if self.exchange.position_mode() or config.get("marginType") != "ISOLATED" or str(config.get("isAutoAddMargin")).lower() != "false":
-            self._block(task, "合约须为单向持仓、逐仓，且关闭自动追加保证金")
+        expected, auto_add_margin = margin_settings(task["config"])
+        required = []
+        if config.get("marginType") != expected:
+            required.append(f'{task["symbol"]} 须在币安切换为{MARGIN_MODES[expected]}')
+        if expected == config.get("marginType") == "ISOLATED":
+            expected_auto_add = "true" if auto_add_margin else "false"
+            if str(config.get("isAutoAddMargin")).lower() != expected_auto_add:
+                action = "开启" if auto_add_margin else "关闭"
+                required.append(f"须在币安{action}自动追加保证金")
+        if required:
+            self._block(task, "，".join(required))
             return None
         return config
 
@@ -757,10 +1035,25 @@ class LiveService:
         reserve = sum((decimal(other["order"]["budget"]) for other in self.tasks.values() if other.get("order")), Decimal(0))
         reserve_margin = sum((decimal(other["order"]["margin"]) for other in self.tasks.values()
                               if other.get("order")), Decimal(0))
+        for other in self.tasks.values():
+            trade = other.get("trade")
+            if not trade or other.get("order"):
+                continue
+            key = (other["symbol"], trade.get("position_side", "BOTH"))
+            if not self.account_positions.get(key):
+                # A confirmed fill can precede its appearance in the account snapshot.
+                filled = decimal(trade["entry_fill"]) * decimal(trade["exact_quantity"])
+                reserve += filled
+                reserve_margin += filled / decimal(trade["leverage"])
         budget = decimal(config["margin"]) * config["leverage"]
         if budget + reserve + decimal(account["notional"]) > decimal(limits["max_notional"]):
             raise EntryRejected("超过账户总敞口上限")
-        if budget / config["leverage"] + reserve_margin + budget * Decimal("0.001") > decimal(account["available"]):
+        balance = account
+        if config.get("margin_mode", DEFAULT_MARGIN_MODE) == "CROSSED":
+            balance = account.get("cross")
+            if balance is None:
+                raise ValueError("币安账户缺少全仓保证金数据，暂不能开仓")
+        if budget / config["leverage"] + reserve_margin + budget * Decimal("0.001") > decimal(balance["available"]):
             raise EntryRejected("账户可用保证金不足")
         quantity = rounded(budget / max(limit, best), decimal(lot["stepSize"]))
         if not decimal(lot["minQty"]) <= quantity <= decimal(lot["maxQty"]):
@@ -778,18 +1071,30 @@ class LiveService:
             raise EntryRejected("超过单笔计划亏损上限")
         return quantity, limit, budget
 
-    def _check_liquidation(self, task, signal, price, quantity, config):
-        notional = price * quantity
+    def _check_liquidation(self, task, signal, price, quantity, config, other_notional, account):
+        notional = price * quantity + other_notional
         if notional > decimal(config["maxNotionalValue"]):
             raise EntryRejected("超过币安当前杠杆的名义金额")
+        cross = config["marginType"] == "CROSSED"
+        stop = decimal(signal["stop"])
+        buffer = price * Decimal("0.005")
+        stress_price = max(Decimal(0), stop - buffer) if signal["side"] == "long" else stop + buffer
+        if cross:
+            notional = max(notional, stress_price * quantity + other_notional)
         raw = self.exchange.brackets(task["symbol"])
         bracket = next((item for item in raw["brackets"] if decimal(item["notionalCap"]) >= notional), None)
         if bracket is None:
             raise ValueError("无法核对维持保证金档位")
         mmr = decimal(bracket["maintMarginRatio"])
+        if cross:
+            cross_balance = account["cross"]
+            new_loss = quantity * (abs(price - stress_price) + (price + stress_price) * Decimal("0.001"))
+            remaining_equity = decimal(cross_balance["equity"]) - new_loss
+            maintenance = decimal(cross_balance["maintenance"]) + mmr * stress_price * quantity
+            if remaining_equity <= maintenance:
+                raise EntryRejected("按止损压力估算，全仓账户保证金缓冲不足")
+            return
         margin_ratio = Decimal(1) / signal["config"]["leverage"] - Decimal("0.002")
-        buffer = price * Decimal("0.005")
-        stop = decimal(signal["stop"])
         if signal["side"] == "long":
             liquidation = price * (1 - margin_ratio) / (1 - mmr)
             safe = stop - liquidation >= buffer
@@ -799,15 +1104,16 @@ class LiveService:
         if not safe:
             raise EntryRejected("原止损与估算强平价间的缓冲不足")
 
-    def _submit_entry(self, task, signal, quantity, price, budget):
+    def _submit_entry(self, task, signal, quantity, price, budget, position_side):
         side = "BUY" if signal["side"] == "long" else "SELL"
         signal["attempt"] += 1
         client_id = "qe" + uuid.uuid4().hex
-        task["order"] = {"id": client_id, "budget": str(budget),
+        task["order"] = {"id": client_id, "budget": str(budget), "position_side": position_side,
                          "margin": str(budget / signal["config"]["leverage"]), "sent_ms": self.clock()}
         self._save(task)
         try:
-            order = self.exchange.ioc(task["symbol"], side, quantity, price, client_id)
+            order = self.exchange.ioc(task["symbol"], side, quantity, price, client_id,
+                                      **self._position_side_args(position_side))
         except ExchangeError as exc:
             if exc.uncertain:
                 self._state(task, "recovering", "提交结果待核对，暂停开仓", "order_uncertain", notify=True)
@@ -836,6 +1142,14 @@ class LiveService:
         self._record_order(task, order)
 
     def _record_order(self, task, order):
+        position_side = self._owned_position_side(task)
+        if position_side in HEDGE_SIDES:
+            actual_side = order.get("positionSide")
+            if actual_side is None:
+                self._state(task, "recovering", "等待币安确认开仓持仓方向")
+                return
+            if actual_side != position_side:
+                raise ValueError("币安开仓成交的持仓方向与任务不一致")
         if order.get("executedQty") in (None, ""):
             self._state(task, "recovering", "等待币安确认开仓成交数量")
             return
@@ -852,7 +1166,9 @@ class LiveService:
             if not task.get("trade"):
                 trade = {
                     "id": identifier, "status": "open", "side": signal["side"], "signal_time_ms": signal["close_ms"],
+                    "position_side": position_side,
                     "entry_time_ms": int(order.get("updateTime") or self.clock()), "entry_reference": signal["reference"],
+                    "margin": signal["config"]["margin"], "margin_mode": margin_settings(signal["config"])[0],
                     "initial_stop": signal["stop"], "stop": signal["stop"], "target": signal["target"],
                     "protection_deadline": self.clock() + PROTECTION_TIMEOUT_MS,
                     "stop_id": "qs" + identifier[2:], "target_id": "qt" + identifier[2:], "leverage": signal["config"]["leverage"],
@@ -866,10 +1182,11 @@ class LiveService:
                 task["signal"] = None
             initial_fill = not trade.get("entry_notified")
             trade["entry_notified"] = True
-            entry_data = {key: trade[key] for key in ("side", "quantity", "entry_fill", "stop", "target", "leverage")}
+            entry_data = opening_notice_details(trade) if initial_fill else None
             self._state(task, "protecting", "开仓已成交，确认止盈止损", "entry_filled" if initial_fill else None,
                         entry_data, initial_fill)
-            amount = decimal(self.exchange.position(task["symbol"])["positionAmt"])
+            position = self.exchange.position(task["symbol"], **self._position_side_args(position_side))
+            amount = decimal(position["positionAmt"])
             if amount and (amount > 0) == (trade["side"] == "long") and abs(amount) <= quantity:
                 self._ensure_protection(task, task["trade"], [])
         elif order["status"] in TERMINAL:
@@ -881,9 +1198,10 @@ class LiveService:
                 self._save(task)
 
     def _block(self, task, reason, kind="blocked"):
-        notify = (task["status"], task["message"]) != ("blocked", reason)
-        task["control"] = "blocked"
-        self._state(task, "blocked", reason, kind if notify else None, notify=notify)
+        status = task["control"] if task["control"] in FINISHING_TASKS else "blocked"
+        notify = (task["status"], task["message"]) != (status, reason)
+        task["control"] = status
+        self._state(task, status, reason, kind if notify else None, notify=notify)
 
     @staticmethod
     def _algo_ids(algos):
@@ -892,7 +1210,9 @@ class LiveService:
     @staticmethod
     def _matching_protection(row, trade, kind, price):
         expected_side = "SELL" if trade["side"] == "long" else "BUY"
-        return (row.get("side") == expected_side and row.get("orderType", row.get("type")) == kind
+        position_side = trade.get("position_side", "BOTH")
+        return (row.get("positionSide", "BOTH") == position_side
+                and row.get("side") == expected_side and row.get("orderType", row.get("type")) == kind
                 and row.get("workingType") == "MARK_PRICE" and str(row.get("closePosition")).lower() == "true"
                 and decimal(row.get("triggerPrice", 0)) == decimal(price))
 
@@ -902,6 +1222,7 @@ class LiveService:
         symbol = task["symbol"]
         close_side = "SELL" if trade["side"] == "long" else "BUY"
         active = {row["clientAlgoId"]: row for row in algos}
+        already_confirmed = trade.get("stop_id_confirmed") and trade.get("target_id_confirmed")
         for id_field, price_field, kind in (("stop_id", "stop", "STOP_MARKET"),
                                             ("target_id", "target", "TAKE_PROFIT_MARKET")):
             client_id = trade[id_field]
@@ -912,7 +1233,10 @@ class LiveService:
                     trade[submission] = True
                     self._save(task)
                     try:
-                        existing = self.exchange.protect(symbol, close_side, None, decimal(trade[price_field]), kind, client_id)
+                        existing = self.exchange.protect(
+                            symbol, close_side, None, decimal(trade[price_field]), kind, client_id,
+                            **self._position_side_args(trade.get("position_side")),
+                        )
                     except ExchangeError as exc:
                         if not exc.uncertain:
                             trade.pop(submission)
@@ -927,7 +1251,8 @@ class LiveService:
                     self._block(task, "币安保护单与原计划不一致，请核对持仓", "protection_missing")
                     return
                 trade[id_field + "_confirmed"] = True
-                self._save(task)
+                if id_field == "stop_id":
+                    self._save(task)
             except (ExchangeError, ValueError):
                 if not trade.get("protection_alert"):
                     trade["protection_alert"] = True
@@ -935,8 +1260,14 @@ class LiveService:
                 if self.clock() >= trade["protection_deadline"] and not trade.get("stop_id_confirmed"):
                     self._emergency_exit(task)
                 return
-        self._state(task, "running" if task["control"] == "running" else task["control"],
-                    "实际仓位和保护单已确认")
+        # Persist the initial confirmation of both orders with its notification.
+        message = "止盈止损保护单已确认"
+        details = opening_notice_details(trade) if not already_confirmed else None
+        if task["control"] not in FINISHING_TASKS:
+            self._state(task, task["control"], message, None if already_confirmed else "protection_confirmed",
+                        details, not already_confirmed)
+        elif not already_confirmed:
+            self._save(task, ("protection_confirmed", message, details, True))
 
     def _manage_position(self, task, position, orders, algos):
         trade = task["trade"]
@@ -955,12 +1286,18 @@ class LiveService:
             return True
         if trade.get("emergency_id"):
             emergency = self.exchange.query_order(symbol, trade["emergency_id"])
-            if amount and (emergency is None or emergency["status"] not in TERMINAL):
+            if (amount or task["control"] in FINISHING_TASKS) and (
+                emergency is None or emergency["status"] not in TERMINAL
+            ):
                 return True
             if amount and not trade.get("emergency_residual"):
                 trade["emergency_residual"] = True
                 self._save(task, ("residual", "应急减仓后仍有持仓，请到币安子账户处理",
                                   {"quantity": float(abs(amount))}, True))
+        attempt = trade.get("manual_close")
+        if attempt and not attempt.get("final"):
+            self._reconcile_manual_close(task, attempt)
+            return True
         if not amount:
             # Clear each leftover condition before allowing the next entry.
             for algo in algos:
@@ -973,6 +1310,12 @@ class LiveService:
         expected = decimal(trade["exact_quantity"])
         if (amount > 0) != (trade["side"] == "long") or abs(amount) > expected:
             self._block(task, "实际仓位超出归属范围，等待人工核对")
+            return True
+        if task["control"] == "closing" and not attempt:
+            if orders:
+                self._state(task, "closing", "等待币安现有平仓或委托确认")
+            else:
+                self._submit_manual_close(task, amount)
             return True
         if abs(amount) < expected and trade.get("last_residual") != str(abs(amount)):
             trade["last_residual"] = str(abs(amount))
@@ -999,18 +1342,61 @@ class LiveService:
             self._state(task, "running", "人工接管结束，保护单已核对")
         return True
 
+    def _submit_manual_close(self, task, amount):
+        trade = task["trade"]
+        identifier = "qm" + uuid.uuid4().hex
+        attempt = {"id": identifier, "sent_ms": self.clock()}
+        trade["manual_close"] = attempt
+        self._state(task, "closing", "等待币安确认市价平仓委托", "close_submitted",
+                    {"quantity": float(abs(amount)), "client_id": identifier})
+        try:
+            self.exchange.reduce_market(
+                task["symbol"], "SELL" if amount > 0 else "BUY", abs(amount), identifier,
+                **self._position_side_args(trade.get("position_side")),
+            )
+        except ExchangeError as exc:
+            if exc.uncertain:
+                self._state(task, "closing", "平仓委托结果待核对", "close_uncertain", notify=True)
+            else:
+                attempt.update(final=True, retryable=True)
+                self._state(task, "closing", "币安拒绝市价平仓，可核对后重试", "close_failed",
+                            {"detail": str(exc)}, True)
+
+    def _reconcile_manual_close(self, task, attempt):
+        trade = task["trade"]
+        symbol = task["symbol"]
+        order = self.exchange.query_order(symbol, attempt["id"])
+        if order is None or order["status"] not in TERMINAL:
+            if self.clock() - attempt["sent_ms"] >= PROTECTION_TIMEOUT_MS:
+                self._block(task, "平仓委托仍待确认，请核对币安委托", "close_uncertain")
+            return
+        position_side = trade.get("position_side", "BOTH")
+        if order.get("positionSide", "BOTH") != position_side:
+            self._block(task, "平仓委托方向与任务持仓不一致，请核对币安", "close_uncertain")
+            return
+        position = self.exchange.position(symbol, **self._position_side_args(position_side))
+        remaining = decimal(position["positionAmt"])
+        attempt["final"] = True
+        if remaining:
+            attempt["retryable"] = True
+            self._state(task, "closing", "市价平仓后仍有剩余仓位，可核对后重试", "residual",
+                        {"quantity": float(abs(remaining))}, True)
+        else:
+            self._state(task, "closing", "币安已确认空仓，正在清理保护单和记录成交")
+
     def _emergency_exit(self, task):
         trade = task["trade"]
         if trade.get("emergency_id") or task.get("order") or task["control"] == "takeover":
             return
-        amount = decimal(self.exchange.position(task["symbol"])["positionAmt"])
+        side_args = self._position_side_args(trade.get("position_side"))
+        amount = decimal(self.exchange.position(task["symbol"], **side_args)["positionAmt"])
         if not amount or (amount > 0) != (trade["side"] == "long") or abs(amount) > decimal(trade["exact_quantity"]):
             return
         client_id = "qx" + uuid.uuid4().hex
         trade["emergency_id"] = client_id
         self._block(task, "止损异常，尝试应急减仓", "protection_failed")
         try:
-            self.exchange.reduce_market(task["symbol"], "SELL" if amount > 0 else "BUY", abs(amount), client_id)
+            self.exchange.reduce_market(task["symbol"], "SELL" if amount > 0 else "BUY", abs(amount), client_id, **side_args)
         except ExchangeError as exc:
             if not exc.uncertain:
                 trade.pop("emergency_id", None)
@@ -1019,10 +1405,13 @@ class LiveService:
 
     def _record_close(self, task):
         trade = task["trade"]
+        position_side = trade.get("position_side", "BOTH")
         rows = self.exchange.trades(task["symbol"], max(0, trade["signal_time_ms"] - 1))
         positions = []
         exits = []
         for row in rows:
+            if position_side in HEDGE_SIDES and row.get("positionSide") != position_side:
+                continue
             if int(row["orderId"]) == int(trade["entry_order_id"]):
                 positions.append(row)
             elif int(row["time"]) >= trade["entry_time_ms"] - 2000 and row["side"] != ("BUY" if trade["side"] == "long" else "SELL"):
@@ -1038,19 +1427,28 @@ class LiveService:
         funding = [row for row in self.exchange.income(trade["entry_time_ms"])
                    if row.get("symbol") == task["symbol"] and row["incomeType"] == "FUNDING_FEE"
                    and int(row["time"]) <= exit_stamp]
+        funding_unallocated = position_side in HEDGE_SIDES and any(row.get("positionSide") not in HEDGE_SIDES for row in funding)
+        if position_side in HEDGE_SIDES:
+            funding = [row for row in funding if row.get("positionSide") == position_side]
         complete = all(row["commissionAsset"] == "USDT" for row in fee_rows) and all(row["asset"] == "USDT" for row in funding)
         funding_sum = sum((decimal(row["income"]) for row in funding if row["asset"] == "USDT"), Decimal(0))
         trade.update(status="closed", exit_time_ms=exit_stamp,
                      exit_fill=float(sum((decimal(row["price"]) * decimal(row["qty"]) for row in exits), Decimal(0)) / quantity),
                      entry_fee=float(sum((decimal(row["commission"]) for row in positions if row["commissionAsset"] == "USDT"), Decimal(0))),
                      exit_fee=float(sum((decimal(row["commission"]) for row in exits if row["commissionAsset"] == "USDT"), Decimal(0))),
-                     gross_pnl=float(pnl), funding=float(funding_sum), net_pnl=float(pnl - fees + funding_sum) if complete else None)
+                     gross_pnl=float(pnl), funding=None if funding_unallocated else float(funding_sum),
+                     funding_unallocated=funding_unallocated,
+                     net_pnl=float(pnl - fees + funding_sum) if complete and not funding_unallocated else None)
         task["trades"].append(trade)
         task["trade"] = None
         task["order"] = None
         task["signal"] = None
         task["entry_after_ms"] = self.clock()
-        self._state(task, task["control"], "已核对实际平仓成交", "closed", {"net_pnl": trade["net_pnl"]})
+        close_data = {key: trade[key] for key in ("side", "quantity", "exact_quantity", "entry_fill", "exit_fill",
+                                                 "net_pnl", "entry_time_ms", "exit_time_ms")}
+        self._state(task, task["control"], "平仓成交已核对", "closed", close_data, notify=True)
+        if task["control"] in FINISHING_TASKS:
+            self._complete_stop(task)
 
     def _position_view(self, task, position, algos):
         amount = decimal(position["positionAmt"])
@@ -1067,6 +1465,19 @@ class LiveService:
         } if amount else None
         self._save(task)
 
+    def _notice_equity(self, row, details, exchange):
+        if "account_equity" in details or exchange is None:
+            return
+        # Fetch after the trading event is committed, outside the execution lock.
+        try:
+            asset = usdt_asset(exchange.account())
+            equity = decimal(asset["marginBalance"])
+        except (ExchangeError, ValueError, KeyError, DecimalException):
+            return
+        details["account_equity"] = str(equity)
+        with self.lock, self.db:
+            self.db.execute("UPDATE events SET data=? WHERE id=?", (json.dumps(details, ensure_ascii=False), row["id"]))
+
     def _deliver(self):
         while not self.closed.is_set():
             with self.lock:
@@ -1074,7 +1485,8 @@ class LiveService:
                     "SELECT * FROM events WHERE delivery='pending' AND retry_ms<=? ORDER BY id LIMIT 1", (self.clock(),)
                 ).fetchone()
                 task = self.tasks.get(row["task_id"]) if row else None
-                name = f'{task["name"]} · {task["symbol"]}' if task else "币安子账户"
+                task_view = {key: task[key] for key in ("name", "symbol", "interval")} if task else {}
+                exchange = self.exchange
                 webhook = self.wecom_webhook
             if not row:
                 self.closed.wait(2)
@@ -1083,12 +1495,14 @@ class LiveService:
                 self.closed.wait(10)
                 continue
             details = json.loads(row["data"])
-            labels = {"side": "方向", "quantity": "实际数量", "entry_fill": "成交均价", "stop": "止损",
-                      "target": "止盈", "leverage": "杠杆", "detail": "原因"}
-            lines = [f"{'实盘' if self.environment == 'production' else '合约测试'} · {row['message']}", name]
-            lines.extend(f"{labels[key]} {value}" for key, value in details.items() if key in labels)
+            if row["type"] in TRADE_NOTICES:
+                self._notice_equity(row, details, exchange)
+                message = live_trade_message(self.environment, row["type"], task_view, details)
+            else:
+                message = live_event_message(self.environment, row["type"], row["message"], row["time_ms"],
+                                             task_view, details)
             try:
-                send_message(webhook, "\n".join(lines)[:500])
+                send_message(webhook, message)
             except WeComError:
                 with self.lock, self.db:
                     self.db.execute("UPDATE events SET attempts=attempts+1,retry_ms=? WHERE id=?",
@@ -1096,3 +1510,10 @@ class LiveService:
             else:
                 with self.lock, self.db:
                     self.db.execute("UPDATE events SET delivery='sent' WHERE id=?", (row["id"],))
+                    if row["type"] == "protection_confirmed" and details.get("trade_id"):
+                        # Do not retry an outdated pending notice after delivering the confirmed status.
+                        self.db.execute(
+                            "UPDATE events SET delivery='superseded' WHERE task_id=? AND type='entry_filled' "
+                            "AND delivery='pending' AND id<? AND json_extract(data,'$.trade_id')=?",
+                            (row["task_id"], row["id"], details["trade_id"]),
+                        )

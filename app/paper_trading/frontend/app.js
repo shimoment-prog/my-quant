@@ -34,7 +34,8 @@
   const liveConfigEnvironment = document.getElementById('live-config-environment');
   const liveEnvironments = {demo: '合约测试环境', production: '正式子账户'};
   const liveSessions = Object.fromEntries(Object.keys(liveEnvironments).map(environment => [environment, {
-    overview: null, detail: null, taskId: null, search: '', request: 0, loading: false, action: false, chart: null,
+    overview: null, detail: null, taskId: null, search: '', showArchived: false,
+    request: 0, loading: false, action: false, chart: null,
   }]));
   const liveConnection = {
     dialog: document.getElementById('live-connection-dialog'),
@@ -53,6 +54,7 @@
   const liveStatusNames = {
     draft: '草稿', running: '运行中', waiting: '等待价格', paused: '暂停开仓',
     takeover: '人工接管', blocked: '待核对', recovering: '对账中', protecting: '挂保护单中',
+    stopping: '停止中', closing: '平仓中', stopped: '已停止', archived: '已归档',
   };
   const emaStrategyDefaults = {prior_bars: 3, exit_model: 'rr15'};
   const dmiFields = [
@@ -187,23 +189,32 @@
     </button>`;
   }
 
+  function liveTaskControl(task) {
+    return task.control || task.status;
+  }
+
+  function visibleLiveTasks(live, overview = live.overview) {
+    return (overview?.tasks || []).filter(task => (liveTaskControl(task) === 'archived') === live.showArchived);
+  }
+
   function renderSidebar() {
     const environment = state.view === 'live' ? state.liveEnvironment : null;
     const liveMode = Boolean(environment);
     const listing = liveMode ? state.live.overview : state;
-    const tasks = listing?.tasks || [];
-    const folders = listing?.folders || [];
+    const archived = liveMode && state.live.showArchived;
+    const tasks = liveMode ? visibleLiveTasks(state.live) : state.tasks;
+    const folders = archived ? [] : listing?.folders || [];
     const renderTask = liveMode ? liveTaskButton : taskButton;
     const taskLabel = {production: '正式子账户任务', demo: '合约测试任务'}[environment] || '模拟任务';
     const search = liveMode ? state.live.search : state.search;
     const searchInput = document.getElementById('task-search');
     const library = document.getElementById('library-nav');
     const taskList = document.getElementById('task-list');
-    document.getElementById('sidebar-title').textContent = liveMode ? taskLabel : '我的任务';
+    document.getElementById('sidebar-title').textContent = archived ? '已归档任务' : liveMode ? taskLabel : '我的任务';
     document.getElementById('sidebar-account-note').textContent = liveMode ? '任务共用同一合约账户' : '每个任务拥有独立账户';
     document.getElementById('task-count').textContent = listing ? tasks.length : '—';
     document.getElementById('new-task').hidden = liveMode;
-    document.getElementById('new-folder').hidden = !Array.isArray(listing?.folders);
+    document.getElementById('new-folder').hidden = archived || !Array.isArray(listing?.folders);
     library.hidden = liveMode;
     library.setAttribute('aria-pressed', state.view === 'library' || state.view === 'editor');
     document.getElementById('paper-nav').setAttribute('aria-pressed', !liveMode);
@@ -239,10 +250,16 @@
       if (folders.length) sections.push('<div class="unfiled-heading">未归类任务</div>');
       sections.push(...loose.map(renderTask));
     }
-    let empty = liveMode ? '当前环境还没有任务。' : '还没有模拟任务。点击“新建”配置第一个任务。';
+    let empty = liveMode ? (archived ? '当前环境暂无已归档任务。' : '当前环境暂无未归档任务。') :
+      '还没有模拟任务。点击“新建”配置第一个任务。';
     if (!listing) empty = state.live.error ? '任务列表加载失败。' : '正在加载任务…';
     else if (query) empty = '没有匹配的任务或文件夹。';
-    const html = sections.join('') || `<p class="sidebar-empty">${empty}</p>`;
+    const archiveCount = liveMode ? (listing?.tasks || []).filter(task => liveTaskControl(task) === 'archived').length : 0;
+    const archiveToggle = archived || archiveCount ? `<button class="button button-small live-archive-toggle" type="button"
+      data-action="live-archive-toggle" data-sidebar-key="live-archive-toggle" aria-pressed="${archived}"${state.live.action ? ' disabled' : ''}>
+      ${archived ? '返回任务列表' : `已归档任务（${archiveCount}）`}
+    </button>` : '';
+    const html = archiveToggle + (sections.join('') || `<p class="sidebar-empty">${empty}</p>`);
     taskList.classList.toggle('has-folders', Boolean(folders.length));
     setSidebarMarkup(taskList, html);
   }
@@ -606,7 +623,8 @@
       const overview = await liveApi('', undefined, environment);
       if (!current()) return;
       if (overview.environment !== environment) throw new Error('后台返回的执行环境与当前选择不符，请刷新或重启服务。');
-      const selected = overview.tasks?.some(task => task.id === id) ? id : overview.tasks?.[0]?.id || null;
+      const tasks = visibleLiveTasks(live, overview);
+      const selected = tasks.some(task => task.id === id) ? id : tasks[0]?.id || null;
       if (selected !== live.taskId) {
         clearLiveChart();
         live.detail = null;
@@ -786,6 +804,7 @@
     const account = overview.account || {};
     const limits = overview.limits || {};
     const limitsReady = Number(limits.max_notional) > 0 && Number(limits.daily_loss) > 0;
+    const positionMode = {hedge: '双向持仓', one_way: '单向持仓'}[overview.position_mode] || '待核对';
     let connection = '执行服务已启用';
     if (!overview.configured) connection = '等待服务端配置子账户凭据';
     else if (!overview.enabled) connection = '执行服务当前停用';
@@ -809,9 +828,9 @@
           <div class="kpi"><span class="kpi-label">${label} · USDT</span>
           <strong class="kpi-value ${label === '今日净盈亏' ? pnlClass(value) : ''}">${label === '今日净盈亏' ? signed(value) : number(value)}</strong></div>`).join('')}
       </div>
-      <p class="subtitle">账户总敞口上限 ${number(limits.max_notional)} USDT · 单日亏损上限 ${number(limits.daily_loss)} USDT</p>
+      <p class="subtitle">持仓模式 ${positionMode} · 账户总敞口上限 ${number(limits.max_notional)} USDT · 单日亏损上限 ${number(limits.daily_loss)} USDT</p>
       ${overview.tasks?.length ? '' : '<p class="notice gap">在已验证的 1 小时双肯特纳 + DMI 模拟任务中选择「部署到实盘」。</p>'}`);
-    const task = overview.tasks?.find(item => item.id === live.taskId);
+    const task = visibleLiveTasks(live).find(item => item.id === live.taskId);
     renderLiveTask(task, limitsReady);
   }
 
@@ -828,6 +847,7 @@
       pane.dataset.taskId = task.id;
       pane.innerHTML = `
         <section id="live-task-summary" class="panel section-gap"></section>
+        <section id="live-task-operations" class="panel gap live-task-operations" aria-labelledby="live-task-operations-title"></section>
         <section id="live-chart-panel" class="panel chart-panel gap" hidden>
           <h3>${esc(task.symbol)} · ${esc(task.interval)}</h3>
           <div id="live-chart-legend" class="chart-legend"></div>
@@ -839,8 +859,10 @@
         <section id="live-event-list" class="gap"></section>`;
     }
     const config = task.config || {};
+    const marginMode = config.margin_mode ?? 'ISOLATED';
     const position = task.position;
     const signal = task.signal;
+    const control = liveTaskControl(task);
     const {configured, enabled, paused} = live.overview;
     const blockers = [];
     if (!limitsReady) blockers.push('在「账户风控」保存账户总敞口上限和账户单日亏损上限');
@@ -848,13 +870,13 @@
     else if (!enabled) blockers.push('启用当前环境的执行服务');
     if (paused) blockers.push('恢复账户开仓');
     const canRun = blockers.length === 0;
-    const showBlockers = !canRun && ['draft', 'paused', 'takeover', 'blocked'].includes(task.status);
-    const message = showBlockers ? `启动或恢复任务前请${blockers.join('，并')}` : task.message;
-    let executionButtons = '';
-    if (task.status === 'draft') executionButtons = liveButton('start', '启动执行', {id: task.id, style: 'button-primary', disabled: !canRun});
-    else if (['paused', 'takeover', 'blocked'].includes(task.status)) {
-      executionButtons = liveButton('resume', '恢复自动管理', {id: task.id, style: 'button-primary', disabled: !canRun});
-    } else executionButtons = liveButton('pause', '暂停开仓', {id: task.id});
+    const showBlockers = !canRun && ['draft', 'paused', 'takeover', 'blocked', 'stopped'].includes(control);
+    const legacyPositionBlock = task.status === 'blocked' && (
+      task.message === '合约须为单向持仓、逐仓，且关闭自动追加保证金'
+      || task.message?.startsWith('账户须切换为单向持仓')
+    );
+    const taskMessage = legacyPositionBlock ? '恢复自动管理后将重新核对币安的保证金模式' : task.message;
+    const message = showBlockers ? `启动或恢复任务前请${blockers.join('，并')}` : taskMessage;
     const source = state.tasks.find(item => item.id === task.source_task_id);
     const strategy = task.strategy || taskStrategy(source);
     liveSetMarkup(document.getElementById('live-task-summary'), `
@@ -865,15 +887,15 @@
         </div>
         <div class="actions">
           ${source ? liveButton('source', '查看模拟来源', {id: source.id}) : ''}
-          ${Array.isArray(live.overview.folders) ? liveButton('move-folder', '移动到文件夹', {id: task.id}) : ''}
-          ${liveButton('edit', '调整资金参数', {id: task.id})}
-          ${executionButtons}
-          ${!['draft', 'takeover'].includes(task.status) ? liveButton('takeover', '人工接管', {id: task.id}) : ''}
+          ${control !== 'archived' && Array.isArray(live.overview.folders) ? liveButton('move-folder', '移动到文件夹', {id: task.id}) : ''}
+          ${control !== 'archived' ? liveButton('edit', '调整资金参数', {id: task.id}) : ''}
         </div>
       </div>
       ${strategy.id === KELTNER_DMI_STRATEGY && strategy.params ? `<p class="subtitle">${esc(codeRuleSummary(strategy))}</p>` : ''}
       ${message ? `<p class="notice gap-small${showBlockers ? ' warning' : ''}">${esc(message)}</p>` : ''}
       <div class="detail-grid">
+        ${detailItem('保证金模式', liveMarginModes[marginMode] || '—')}
+        ${marginMode === 'ISOLATED' ? detailItem('自动追加保证金', config.auto_add_margin === true ? '开启' : '关闭') : ''}
         ${detailItem('每笔保证金 · USDT', number(config.margin))}
         ${detailItem('杠杆', finite(config.leverage) ? `${config.leverage} 倍` : '—')}
         ${detailItem('单笔计划亏损上限 · USDT', number(config.max_loss))}
@@ -894,6 +916,7 @@
           ${detailItem('策略止损', price(signal.stop))}${detailItem('策略止盈', price(signal.target))}
         </div>
       </div>` : ''}`);
+    renderLiveTaskOperations(task, canRun, enabled);
     if (live.detail?.task?.id !== task.id) {
       liveSetMarkup(document.getElementById('live-trade-list'), '<p class="notice">正在读取该任务的成交与事件。</p>');
       return;
@@ -901,6 +924,47 @@
     renderLiveTrades(live.detail.trades);
     renderLiveEvents(live.detail.events);
     renderLiveChart(live.detail);
+  }
+
+  function renderLiveTaskOperations(task, canRun, enabled) {
+    const control = liveTaskControl(task);
+    const hasExposure = task.position || task.has_open_trade || task.has_pending_order;
+    const button = (action, label, options = {}) => liveButton(action, label, {id: task.id, ...options});
+    const buttons = [];
+    if (control === 'draft') {
+      buttons.push(button('start', '启动执行', {style: 'button-primary', disabled: !canRun}));
+      if (task.control) buttons.push(button('delete', '删除草稿', {style: 'button-danger', disabled: Boolean(hasExposure)}));
+    } else if (control === 'archived') {
+      buttons.push(button('restore', '恢复归档'));
+    } else if (control === 'stopped') {
+      buttons.push(button('resume', '重新启动', {style: 'button-primary', disabled: !canRun}));
+      buttons.push(button('archive', '归档任务', {disabled: Boolean(hasExposure)}));
+    } else if (control === 'stopping') {
+      if (hasExposure) buttons.push(button('close', '立即平仓并停止', {style: 'button-danger', disabled: !enabled}));
+    } else if (control === 'closing') {
+      if (task.can_retry_close) buttons.push(button('close', '重试平仓', {style: 'button-danger', disabled: !enabled}));
+    } else {
+      if (['paused', 'takeover', 'blocked'].includes(control)) {
+        buttons.push(button('resume', '恢复自动管理', {style: 'button-primary', disabled: !canRun}));
+      } else {
+        buttons.push(button('pause', '暂停开仓'));
+      }
+      if (control !== 'takeover') buttons.push(button('takeover', '人工接管'));
+      if (task.control) {
+        buttons.push(button('stop', '停止任务'));
+        if (hasExposure) buttons.push(button('close', '立即平仓并停止', {style: 'button-danger', disabled: !enabled}));
+      }
+    }
+    const hint = {
+      stopping: '已有仓位按原止盈止损退出，工作台随后核对仓位和委托。',
+      closing: '工作台正在核对该任务的平仓结果和相关委托。',
+    }[control];
+    liveSetMarkup(document.getElementById('live-task-operations'), `
+      <div class="row">
+        <h3 id="live-task-operations-title">任务操作</h3>
+        ${buttons.length ? `<div class="actions">${buttons.join('')}</div>` : ''}
+      </div>
+      ${hint ? `<p class="subtitle">${hint}</p>` : ''}`);
   }
 
   function liveSide(side) {
@@ -915,7 +979,7 @@
       <td>${price(trade.entry_reference)}</td><td>${price(trade.entry_fill)}</td><td>${price(trade.quantity)}</td>
       <td>${price(trade.initial_stop ?? trade.stop)}</td><td>${price(trade.target)}</td>
       <td>${fullDate(trade.exit_time_ms)}</td><td>${price(trade.exit_fill)}</td>
-      <td class="${pnlClass(trade.net_pnl)}">${signed(trade.net_pnl)}</td></tr>`).join('');
+      <td class="${pnlClass(trade.net_pnl)}">${signed(trade.net_pnl)}${trade.status === 'closed' && trade.net_pnl == null && trade.funding_unallocated ? '<span class="table-subtext">资金费计入账户盈亏</span>' : ''}</td></tr>`).join('');
     const content = rows ? `<div class="table-wrap gap-small"><table><thead><tr>
       <th>方向</th><th>开仓时间</th><th>参考价</th><th>开仓均价</th><th>数量</th><th>止损</th><th>止盈</th>
       <th>平仓时间</th><th>平仓均价</th><th>净盈亏 · USDT</th>
@@ -1058,6 +1122,7 @@
     context.showLegend();
   }
 
+  const liveMarginModes = {ISOLATED: '逐仓', CROSSED: '全仓'};
   const liveFields = {
     margin: ['每笔保证金 · USDT', 'min="0.01" step="any"', ''],
     leverage: ['杠杆 · 倍', 'min="1" max="5" step="1"', '1–5'],
@@ -1067,7 +1132,7 @@
     max_notional: ['账户总敞口上限 · USDT', 'min="0.01" step="any"', '所有实盘任务共用'],
     daily_loss: ['账户单日亏损上限 · USDT', 'min="0.01" step="any"', '达到上限后暂停新开仓'],
   };
-  const liveTaskFields = ['margin', 'leverage', 'slippage_bps', 'max_loss', 'signal_ttl_seconds'];
+  const liveTaskFields = ['margin_mode', 'auto_add_margin', 'margin', 'leverage', 'slippage_bps', 'max_loss', 'signal_ttl_seconds'];
 
   function openLiveConfig(kind, task = null) {
     if (liveDialog.open) return;
@@ -1086,6 +1151,17 @@
       `${task.name} · ${task.symbol} · ${task.interval}${strategy.id === KELTNER_DMI_STRATEGY && strategy.params ? ` · v${strategy.version} · ${codeRuleSummary(strategy)}` : ''}`;
     const values = kind === 'limits' ? limits : kind === 'edit' ? task.config || {} : {};
     document.getElementById('live-config-fields').innerHTML = config.fields.map(name => {
+      if (name === 'margin_mode') {
+        return `<label class="field"><span>保证金模式</span><select name="margin_mode" required>
+          ${selectedOptions(Object.entries(liveMarginModes), values.margin_mode ?? 'ISOLATED')}</select>
+          <small>需与币安该合约的设置一致</small></label>`;
+      }
+      if (name === 'auto_add_margin') {
+        return `<div class="field">
+          <label id="live-auto-add-margin-label" class="checkbox-label"><input type="checkbox" name="auto_add_margin"
+            aria-describedby="live-auto-add-margin-hint"${values.auto_add_margin === true ? ' checked' : ''}>自动追加保证金</label>
+          <small id="live-auto-add-margin-hint"></small></div>`;
+      }
       const [label, bounds, hint] = liveFields[name];
       return `<label class="field"><span>${label}</span><input name="${name}" type="number" ${bounds} value="${esc(values[name])}" required>
         ${hint ? `<small>${hint}</small>` : ''}</label>`;
@@ -1100,6 +1176,14 @@
     const config = state.liveConfig;
     if (!config) return;
     const values = new FormData(liveForm);
+    const autoAddMargin = liveForm.elements.namedItem('auto_add_margin');
+    if (autoAddMargin) {
+      const isolated = values.get('margin_mode') === 'ISOLATED';
+      autoAddMargin.disabled = !isolated || config.busy;
+      document.getElementById('live-auto-add-margin-label').hidden = !isolated;
+      document.getElementById('live-auto-add-margin-hint').textContent = isolated ?
+        '需与币安设置一致。开启后币安可使用合约钱包的可用余额补充保证金。' : '自动追加保证金适用于逐仓。';
+    }
     const amount = Number(values.get('margin')) * Number(values.get('leverage'));
     const preview = amount > 0 ? `预计名义仓位 ${number(amount)} USDT。` : '';
     const note = {
@@ -1115,7 +1199,11 @@
     const config = state.liveConfig;
     if (!config || config.busy) return;
     const input = new FormData(liveForm);
-    const body = Object.fromEntries(config.fields.map(name => [name, Number(input.get(name))]));
+    const body = Object.fromEntries(config.fields.map(name => {
+      if (name === 'margin_mode') return [name, input.get(name)];
+      if (name === 'auto_add_margin') return [name, input.get('margin_mode') === 'ISOLATED' && input.has(name)];
+      return [name, Number(input.get(name))];
+    }));
     const errorNode = document.getElementById('live-config-error');
     const existing = config.kind === 'edit';
     const environment = config.kind === 'deploy' ? liveConfigEnvironment.value : config.environment;
@@ -1146,6 +1234,7 @@
     } finally {
       config.busy = false;
       for (const element of liveForm.elements) element.disabled = false;
+      if (liveDialog.open) updateLiveConfigNote();
     }
   }
 
@@ -1154,19 +1243,42 @@
     const environment = state.liveEnvironment;
     if (live.action || live.overview?.environment !== environment) return;
     const liveTask = live.overview?.tasks?.find(task => task.id === id);
+    if (id && !liveTask) return;
     const production = live.overview?.environment === 'production';
     if (action === 'start' && production && !window.confirm(`在币安正式环境启动「${liveTask?.name || id}」？启动后，符合条件的实时信号会提交真实委托。`)) return;
     if (action === 'resume' && id && production && !window.confirm(`恢复「${liveTask?.name || id}」的自动管理？对账成功后会按策略提交真实委托。`)) return;
     if (action === 'resume' && !id && production && !window.confirm('恢复币安正式环境的账户开仓？')) return;
-    if (action === 'takeover' && !window.confirm('接管后暂停该合约自动开仓，你可以在币安管理现有仓位和止盈止损。确认接管？')) return;
-    const path = id ? `/tasks/${encodeURIComponent(id)}/${action}` : `/${action}`;
+    if (action === 'takeover' && !window.confirm('接管后暂停本任务自动开仓，你可以在币安管理现有仓位和止盈止损。确认接管？')) return;
+    const name = liveTask?.name || id;
+    const positionSide = liveTask?.position?.side;
+    const closeLabel = positionSide ? `「${name}」的${positionSide === 'long' ? '多仓' : '空仓'}` : `「${name}」的仓位`;
+    const confirmation = {
+      stop: `停止「${name}」？任务将暂停新开仓，已有仓位按原止盈止损退出。`,
+      close: `在${liveEnvironment(environment)}市价平掉${closeLabel}并停止任务？实际成交价以币安回报为准。`,
+      archive: `归档「${name}」？成交记录和执行日志可在已归档任务中查看。`,
+      delete: `永久删除草稿「${name}」？`,
+    }[action];
+    if (confirmation && !window.confirm(confirmation)) return;
+    const deleting = action === 'delete';
+    const path = id ? `/tasks/${encodeURIComponent(id)}${deleting ? '' : `/${action}`}` : `/${action}`;
+    const options = deleting ? {method: 'DELETE'} : {method: 'POST', body: '{}'};
     const refresh = () => state.liveEnvironment === environment && loadLive(true);
     live.action = true;
     renderLive();
     try {
-      await liveApi(path, {method: 'POST', body: '{}'}, environment);
+      await liveApi(path, options, environment);
+      if (action === 'restore' && state.liveEnvironment === environment) {
+        live.showArchived = false;
+        live.taskId = id;
+      }
       await refresh();
-      notify('操作已提交，请核对任务状态。');
+      notify({
+        stop: '已请求停止，请查看任务状态。',
+        close: '已请求平仓并停止，请查看币安对账结果。',
+        delete: '草稿已删除。',
+        archive: '任务已归档。',
+        restore: '任务已恢复到任务列表。',
+      }[action] || '操作已提交，请核对任务状态。');
     } catch (error) {
       notify(error.message, true);
       await refresh();
@@ -2182,6 +2294,10 @@
       case 'live-environment': switchLiveEnvironment(button.dataset.environment); break;
       case 'live-deploy': if (eligibleLiveSource(state.detail?.task)) openLiveConfig('deploy', state.detail.task); break;
       case 'live-select': openLive(button.dataset.liveId); break;
+      case 'live-archive-toggle':
+        state.live.showArchived = !state.live.showArchived;
+        openLive(visibleLiveTasks(state.live)[0]?.id ?? null);
+        break;
       case 'live-source': openTask(button.dataset.liveId); break;
       case 'live-edit': {
         const task = state.live.overview?.tasks?.find(item => item.id === button.dataset.liveId);
@@ -2194,6 +2310,11 @@
       case 'live-start':
       case 'live-pause':
       case 'live-resume':
+      case 'live-stop':
+      case 'live-close':
+      case 'live-archive':
+      case 'live-restore':
+      case 'live-delete':
       case 'live-takeover': submitLiveAction(action.slice(5), button.dataset.liveId); break;
       case 'live-pause-all': submitLiveAction('pause'); break;
       case 'live-resume-all': submitLiveAction('resume'); break;

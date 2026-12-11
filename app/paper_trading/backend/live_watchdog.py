@@ -11,7 +11,7 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import Request, build_opener
 
-from .wecom import BEIJING, NoRedirect, WeComError, send_message, validate_webhook
+from .wecom import BEIJING, NoRedirect, WeComError, live_environment_name, send_message, validate_webhook
 
 
 def _health_url(value):
@@ -60,7 +60,7 @@ class Watchdog:
         self._first_poll_ms = None
         self._last_response_ms = None
         self._last_heartbeat_ms = None
-        self._environment = "未知"
+        self._environment = None
         self._down = False
 
     def poll(self, now_ms):
@@ -76,8 +76,7 @@ class Watchdog:
         else:
             self._last_response_ms = now_ms
             heartbeat = payload["heartbeat_ms"]
-            self._environment = {"demo": "测试", "production": "生产", "live": "生产"}.get(
-                payload["environment"], "未知")
+            self._environment = payload["environment"]
             if heartbeat is not None and heartbeat <= now_ms + self._timeout_ms:
                 self._last_heartbeat_ms = heartbeat
             if not payload["configured"]:
@@ -95,12 +94,24 @@ class Watchdog:
             return
         stamp = (datetime.fromtimestamp(self._last_heartbeat_ms / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
                  if self._last_heartbeat_ms else "未收到")
+        environment = live_environment_name(self._environment)
+        checked_at = datetime.fromtimestamp(now_ms / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
         if is_down:
-            message = (f"⚠️ {issue}\n环境：{self._environment}\n最后心跳（北京时间）：{stamp}\n"
-                       "请到币安核对持仓和止盈止损委托。")
+            message = (
+                f"🔴 实盘交易告警 · {issue}\n\n"
+                f"环境：{environment}\n"
+                f"最后心跳（北京时间）：{stamp}\n"
+                "处理建议：到币安核对持仓和止盈止损委托。\n"
+                f"告警时间（北京时间）：{checked_at}"
+            )
         else:
-            message = (f"✅ 实盘执行器心跳恢复\n环境：{self._environment}\n最近心跳（北京时间）：{stamp}\n"
-                       "订单、仓位与开仓状态以平台对账结果为准。")
+            message = (
+                "✅ 实盘执行器心跳恢复\n\n"
+                f"环境：{environment}\n"
+                f"最近心跳（北京时间）：{stamp}\n"
+                "说明：订单、仓位与开仓状态以平台对账结果为准。\n"
+                f"恢复时间（北京时间）：{checked_at}"
+            )
         self._notify(message)
         self._down = is_down
 

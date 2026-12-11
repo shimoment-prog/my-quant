@@ -112,3 +112,10 @@ class LiveSignals:
 
     def chart(self):
         return confirmed_chart(self._specs, self._state["bars"])
+
+    @staticmethod
+    def saved_chart(checkpoint):
+        if not checkpoint:
+            return {"candles": [], "indicators": []}
+        params = checkpoint["signature"]["strategy"]["params"]
+        return confirmed_chart(keltner_dmi.chart_specs(params), checkpoint["bars"])
