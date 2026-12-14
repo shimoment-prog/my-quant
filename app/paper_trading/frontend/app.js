@@ -392,12 +392,12 @@
       const restart = restartable ? '重新启动后会从上次计算位置补算至今，再接回实时模拟。' : '';
       notice = `<div class="notice">${heading}${stoppedAt}${checkpoint}${preserved}${restart}</div>`;
     }
-    else if (connectionPause) notice = '<div class="notice warning">行情恢复中：正在校验历史逐笔成交与K线，按时间顺序补算交易、持仓和账户。数据完整后一起更新；缺失时保持恢复中并重试。此时也可暂停模拟；恢复时会从暂停位置继续补算。</div>';
+    else if (connectionPause) notice = `<div class="notice warning">${esc(connection.status === 'recovering' && connection.message ? connection.message : '行情恢复中，正在校验历史成交与 K 线并补算账户。')}</div>`;
     else if (task.status === 'paused' && manualPause && !ending) notice = '<div class="notice">模拟已暂停：账户、持仓和策略计算保留在暂停位置，图表可继续查看行情。点击“恢复模拟”后，会补算暂停期间的交易、费用和账户变动，再接回实时模拟。</div>';
     else if (connection.message || !['connected', 'live', 'ok', 'healthy', 'running'].includes(connection.status)) notice = `<div class="notice ${task.status === 'error' || connection.status === 'error' ? 'error' : 'warning'}">${esc(connection.message || '正在等待或恢复行情。')}</div>`;
     if (task.recovery_in_progress) {
       const progress = task.replay_progress;
-      notice += `<div class="notice gap-small">${progress ? `历史补算至 ${msDate(progress.through_ms)}，本轮目标 ${msDate(progress.target_ms)}；已处理 ${number(progress.quotes, 0)} 笔聚合成交。` : '历史补算完成前保留上次完整账户。'} 暂停会保留当前计算位置，恢复后补算期间的策略交易；结束和平仓按操作时间生效。</div>`;
+      notice += `<div class="notice gap-small">${progress ? `本轮已处理 ${number(progress.quotes, 0)} 笔聚合成交，目标 ${msDate(progress.target_ms)}。` : ''} ${task.replay_cursor_ms ? `账户已保存至 ${msDate(task.replay_cursor_ms)}。` : ''} 重新恢复时从已保存位置继续。结束和平仓按操作时间生效。</div>`;
     }
     if (task.status !== 'stopped') {
       if (data.pending_order) notice += `<div class="notice gap-small">${manualPause && !ending ? '待成交订单保留在暂停位置，恢复时按历史价格顺序补算。' : '有模拟订单等待后续有效价格成交。信号价与最终模拟成交价可能不同。'}</div>`;
@@ -541,12 +541,66 @@
 
   function renderConfig(container) {
     const task = state.detail.task, config = task.config || {}, strategy = config.strategy || {}, account = config.account || {};
-    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd>${strategy.kind === 'code' ? `<dt>交易规则</dt><dd>${esc(codeRuleSummary(strategy))}</dd>` : ''}<dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section>${wecomTaskPanel(task)}<section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>休眠、断线、重启或手动恢复模拟后，按真实历史聚合成交与K线顺序补算交易、费用、持仓、余额和权益；完整校验后更新账户。暂停冻结计算位置，恢复仍会补算暂停期间的策略交易。</li><li>历史成交缺失时保持恢复中并重试，不用K线高低价猜测触价顺序。补算交易保留来源和补算时间；旧版已经跳过的缺口不静默覆盖。</li></ul>${task.last_replay ? `<p class="form-note">最近历史补算：${fullDate(task.last_replay.from_ms)} ～ ${fullDate(task.last_replay.through_ms)}，${number(task.last_replay.quotes, 0)} 笔聚合成交、${number(task.last_replay.bars, 0)} 根K线；完成于 ${fullDate(task.last_replay.completed_at_ms)}。</p>` : ''}${task.replay_baseline_ms ? `<p class="form-note">账户补算基线：${fullDate(task.replay_baseline_ms)}。旧版已跳过的缺口若需重建，应另建隔离回测，不叠加改写当前账户。</p>` : ''}${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
+    container.innerHTML = `<section class="panel"><div class="row"><h3>本次运行配置快照</h3><button class="button button-small" data-action="${task.status === 'draft' ? 'edit-draft' : 'copy-task'}">${task.status === 'draft' ? '编辑草稿' : '复制为新任务调整'}</button></div><dl class="summary-list gap"><dt>策略</dt><dd>${esc(strategy.name || strategy.id)} · v${esc(strategy.version || '—')} · ${strategy.kind === 'manual' ? '网页手动编排' : '代码接入'}</dd>${strategy.kind === 'code' ? `<dt>交易规则</dt><dd>${esc(codeRuleSummary(strategy))}</dd>` : ''}<dt>币种 / 周期</dt><dd>${esc(task.symbol)} / ${esc(task.interval)}</dd><dt>本金</dt><dd>${number(account.initial_capital)} USDT · 当前任务独享</dd><dt>每笔配置</dt><dd>${account.sizing === 'notional' ? '名义金额' : '保证金'} ${number(account.order_amount)} USDT × ${price(account.leverage)} 倍杠杆</dd><dt>手续费 / 滑点</dt><dd>单边 ${price(account.fee_percent)}% / ${price(account.slippage_ticks)} ticks</dd><dt>创建 / 启动</dt><dd>${fullDate(task.created_at_ms)} / ${fullDate(task.started_at_ms)}</dd></dl><details class="gap"><summary>查看完整规则及参数快照</summary>${jsonBlock(config)}</details></section>${wecomTaskPanel(task)}<section class="panel gap"><h3>模拟成交与统计口径</h3><p class="subtitle">${esc(state.bootstrap?.app?.execution_note || '收盘确认信号后，使用后续有效实时报价模拟成交。')}</p><ul class="form-note"><li>以实际收到的交易价格事件检查止盈止损；信号参考价与模拟成交价分别记录。</li><li>历史K线用于预热；不将启动之前的历史交易记作实时模拟交易。</li><li>单边手续费与滑点按该任务配置计入；当前模型未计永续资金费、标记价触发及强平。</li><li>开仓保证金与杠杆通过仓位数量体现，盈亏不会再次乘以杠杆。</li><li>休眠、断线、重启或手动恢复模拟后，按真实历史聚合成交与K线顺序补算交易、费用、持仓、余额和权益；分段校验并保存账户。暂停冻结已保存位置，恢复仍会补算暂停期间的策略交易。</li><li>历史成交缺失时保持恢复中并重试，不用K线高低价猜测触价顺序。补算交易保留来源和补算时间；旧版已经跳过的缺口不静默覆盖。</li></ul>${task.last_replay ? `<p class="form-note">最近历史补算：${fullDate(task.last_replay.from_ms)} ～ ${fullDate(task.last_replay.through_ms)}，${number(task.last_replay.quotes, 0)} 笔聚合成交、${number(task.last_replay.bars, 0)} 根K线；完成于 ${fullDate(task.last_replay.completed_at_ms)}。</p>` : ''}${task.replay_baseline_ms ? `<p class="form-note">账户补算基线：${fullDate(task.replay_baseline_ms)}。旧版已跳过的缺口若需重建，应另建隔离回测，不叠加改写当前账户。</p>` : ''}${state.detail.metadata ? `<details class="gap-small"><summary>数据来源、运行与统计元信息</summary>${jsonBlock(state.detail.metadata)}</details>` : ''}</section>`;
+  }
+
+  const recoveryRetryTypes = new Set(['start_retry', 'recovery_retry']);
+  const hasRetryCount = log => Object.hasOwn(log.data || {}, 'retry_count');
+  const logUiKey = log => `log-${log.id ?? `${log.time_ms}-${log.type}-${log.message}`}`;
+  const logDisplayTime = log => log.data?.last_failure_ms ?? log.time_ms;
+
+  function groupRecoveryLogs(logs) {
+    const groups = [];
+    for (const log of logs) {
+      const previous = groups.at(-1)?.[0];
+      const error = log.data?.error;
+      if (recoveryRetryTypes.has(log.type) && typeof error === 'string' && error &&
+          !hasRetryCount(log) && log.type === previous?.type &&
+          error === previous.data?.error && !hasRetryCount(previous)) {
+        groups.at(-1).push(log);
+      } else {
+        groups.push([log]);
+      }
+    }
+    return groups;
+  }
+
+  function renderLogGroup(group) {
+    const log = group[0];
+    const oldest = group.at(-1);
+    const data = log.data || {};
+    const aggregated = recoveryRetryTypes.has(log.type) && hasRetryCount(log);
+    const legacyGroup = group.length > 1;
+    const lastFailure = logDisplayTime(log);
+    const message = aggregated && (data.resolved_at_ms || data.interrupted_at_ms)
+      ? log.message.replace(/，\d+\s*秒后自动重试$/, '') : log.message;
+    const hasSummary = aggregated || legacyGroup;
+    const summary = hasSummary ? [
+      data.error ? `原因 ${data.error}` : '',
+      `失败 ${aggregated ? data.retry_count : group.length} 次`,
+      `首次失败 ${fullDate(aggregated ? data.first_failure_ms ?? oldest.time_ms : oldest.time_ms)}`,
+      `最近失败 ${fullDate(lastFailure)}`,
+      data.checkpoint_ms ? `补算断点 ${fullDate(data.checkpoint_ms)}` : '',
+      data.resolved_at_ms ? `已恢复 ${fullDate(data.resolved_at_ms)}` : '',
+      data.interrupted_at_ms ? `已中断 ${fullDate(data.interrupted_at_ms)}` : '',
+    ].filter(Boolean).join(' · ') : '';
+    const details = legacyGroup
+      ? `<summary>查看 ${group.length} 条原始记录</summary>${group.map(event =>
+          `<div class="gap-small"><time>${fullDate(event.time_ms)}</time><p>${esc(event.message)}</p>
+            <pre class="json-block" data-ui-key="${esc(logUiKey(event))}-data">${esc(JSON.stringify(event.data, null, 2))}</pre></div>`).join('')}`
+      : Object.keys(data).length ? `<summary>事件数据</summary>${jsonBlock(data)}` : '';
+    return `<article class="log-item"><time>${msDate(lastFailure)}</time><span class="log-type">${esc(log.type)}</span>
+      <p>${esc(message)}${summary ? `<br><span class="muted">${esc(summary)}</span>` : ''}</p>
+      ${details ? `<details data-ui-key="${esc(logUiKey(oldest))}">${details}</details>` : ''}</article>`;
   }
 
   function renderLogs(container) {
-    const logs = [...(state.detail.logs || [])].sort((a, b) => Number(b.time_ms) - Number(a.time_ms));
-    container.innerHTML = `<div class="row"><h3>本任务运行日志</h3><span class="muted" style="font-size:11px">最近 ${logs.length} 条</span></div><div class="log-list gap-small">${logs.length ? logs.map(log => `<article class="log-item"><time>${msDate(log.time_ms)}</time><span class="log-type">${esc(log.type)}</span><p>${esc(log.message)}</p>${log.data && Object.keys(log.data).length ? `<details data-ui-key="log-${esc(log.id || `${log.time_ms}-${log.type}-${log.message}`)}"><summary>事件数据</summary>${jsonBlock(log.data)}</details>` : ''}</article>`).join('') : '<div class="empty">当前没有运行日志。启动后的行情、信号与订单事件将显示在这里。</div>'}</div>`;
+    const logs = state.detail.logs || [];
+    const groups = groupRecoveryLogs(logs);
+    const shown = groups.length === logs.length ? `最近 ${logs.length} 条` : `最近 ${logs.length} 条，合并显示 ${groups.length} 条`;
+    container.innerHTML = `<div class="row"><h3>本任务运行日志</h3><span class="muted" style="font-size:11px">${shown}</span></div>
+      <div class="log-list gap-small">${groups.length ? groups.map(renderLogGroup).join('') :
+        '<div class="empty">当前没有运行日志。启动后的行情、信号与订单事件将显示在这里。</div>'}</div>`;
   }
 
   function renderLibrary() {
@@ -811,9 +865,27 @@
     else if (overview.paused) connection = '全账户暂停开仓';
     else if (overview.connected === false) connection = overview.message || '等待币安连接';
     const [apiStatus, apiTone] = connectionStatuses[connectionInfo()?.status] || [];
+    const reconciliationTime = fullDate(overview.last_reconciled_ms);
+    const hasReconciled = reconciliationTime !== '—';
+    let reconciliationStatus = hasReconciled ? '' : '等待首次成功对账';
+    let reconciliationTone = '';
+    if (overview.shutting_down) {
+      reconciliationStatus = '执行服务正在停止';
+    } else if (overview.connected === false) {
+      reconciliationStatus = overview.reconciling ? '对账失败，正在重试' : '对账失败';
+      if (hasReconciled) reconciliationStatus += ' · 当前显示上次成功的数据';
+      reconciliationTone = 'warning-text';
+    } else if (overview.reconciling) {
+      reconciliationStatus = hasReconciled ? '正在更新' : '正在进行首次对账';
+    }
     liveSetMarkup(accountPane, `
       <div class="live-environment gap ${overview.environment === 'production' ? 'is-production' : ''}">
-        <div><h2>${liveEnvironment()}</h2><p>${esc(connection)}${apiStatus ? ` · <span class="${apiTone}">${apiStatus}</span>` : ''}</p></div>
+        <div>
+          <h2>${liveEnvironment()}</h2>
+          <p>${esc(connection)}${apiStatus ? ` · <span class="${apiTone}">${apiStatus}</span>` : ''}</p>
+          <p>币安最近成功对账 · <time class="tabular">${reconciliationTime}</time>${reconciliationStatus ?
+            ` · <span class="${reconciliationTone}">${reconciliationStatus}</span>` : ''}</p>
+        </div>
         <div class="actions">
           ${liveButton('connection', '币安 API 设置')}
           ${liveButton('limits', '账户风控')}
@@ -899,7 +971,7 @@
         ${detailItem('每笔保证金 · USDT', number(config.margin))}
         ${detailItem('杠杆', finite(config.leverage) ? `${config.leverage} 倍` : '—')}
         ${detailItem('单笔计划亏损上限 · USDT', number(config.max_loss))}
-        ${detailItem('状态更新时间', fullDate(task.updated_ms))}
+        ${detailItem('任务更新时间', fullDate(task.updated_ms))}
       </div>
       ${position ? `<div class="live-trade-summary gap">
         <div class="row"><h3>当前持仓</h3><span class="${position.protected ? 'positive' : 'warning-text'}">${position.protected ? '止损已确认' : '待核对保护单'}</span></div>

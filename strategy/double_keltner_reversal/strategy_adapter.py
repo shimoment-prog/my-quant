@@ -342,7 +342,7 @@ def summarize(trades, equity, account, events):
     return summary
 
 
-def simulate(candles, request, start, end, step):
+def simulate(candles, request, start, end, step, *, channel_builder=channels):
     if INTERVAL_SECONDS.get(request["interval"]) != step:
         raise ValueError("Double Keltner reversal requires hourly candles (1h)")
     account, parameters, filters = (request["account"], request["parameters"], request["filters"])
@@ -351,7 +351,7 @@ def simulate(candles, request, start, end, step):
     warmup = (start - candles[0].time) // step
     if warmup < max(ema_length, atr_length) or warmup != request["warmup_bars"]:
         raise ValueError("Insufficient or inconsistent warmup bars")
-    levels = channels(candles, ema_length, atr_length, inner, outer)
+    levels = channel_builder(candles, ema_length, atr_length, inner, outer)
     directional = directional_series(candles, parameters, warmup)
     cash = decimal(account["initial_capital"])
     rate = decimal(account["fee_percent"]) / 100
@@ -408,12 +408,14 @@ def simulate(candles, request, start, end, step):
     return trades, equity, signal_events, levels, warmup, directional
 
 
-def backtest(candles, request, start, end, step):
+def backtest(candles, request, start, end, step, *, channel_builder=channels):
     account, parameters, filters = (request["account"], request["parameters"], request["filters"])
     ema_length, atr_length = parameters["ema_length"], parameters["atr_length"]
     inner, outer = parameters["inner_multiplier"], parameters["outer_multiplier"]
     intrabar = request.get("intrabar", "stop-first")
-    trades, equity, signal_events, levels, warmup, directional = simulate(candles, request, start, end, step)
+    trades, equity, signal_events, levels, warmup, directional = simulate(
+        candles, request, start, end, step, channel_builder=channel_builder,
+    )
     result_summary = summarize(trades, equity, account, signal_events)
     indicator_specs = [
         ("inner_upper", f"橙色上轨 ×{inner:g}", "orange"),

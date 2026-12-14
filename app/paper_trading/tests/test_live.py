@@ -3,13 +3,14 @@
 import os
 import tempfile
 import threading
+import time
 import unittest
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from app.paper_trading.backend.binance_execution import ExchangeError
+from app.paper_trading.backend.binance_execution import ExchangeError, ExchangeRequestCancelled
 from app.paper_trading.backend.engine import KELTNER_STRATEGY_ID
 from app.paper_trading.backend.live import LiveService
 from app.paper_trading.backend.wecom import WeComError
@@ -125,6 +126,8 @@ class LiveExecutionTests(unittest.TestCase):
         state = self.service.snapshot()
         self.assertEqual(state["api_connection"]["status"], "available")
         self.assertEqual(state["api_connection"]["checked_ms"], self.now)
+        self.assertEqual(state["last_reconciled_ms"], self.now)
+        self.assertEqual(state["account"]["equity"], 5000)
         self.market.account.assert_called_once_with()
 
         self.now += 3000
@@ -133,6 +136,8 @@ class LiveExecutionTests(unittest.TestCase):
         state = self.service.snapshot()
         self.assertFalse(state["connected"])
         self.assertEqual(state["message"], "币安请求失败")
+        self.assertEqual(state["last_reconciled_ms"], self.now - 3000)
+        self.assertEqual(state["account"]["equity"], 5000)
         self.assertEqual(state["tasks"][0]["status"], "recovering")
         self.assertTrue(self.connection_events())
         self.assertTrue(all(event["delivery"] is None for event in self.connection_events()))
@@ -143,6 +148,82 @@ class LiveExecutionTests(unittest.TestCase):
         self.assertTrue(self.service.snapshot()["connected"])
         self.assertEqual(task["status"], "running")
         self.assertTrue(all(event["delivery"] is None for event in self.connection_events()))
+
+    def test_overview_and_detail_are_available_while_exchange_holds_execution_lock(self):
+        self.service.tasks[self.task_id]["signal"] = None
+        self.tick()
+        previous_time = self.now
+        self.now += 3000
+        entered = threading.Event()
+        release = threading.Event()
+        read_finished = threading.Event()
+        observed = []
+
+        def slow_account():
+            entered.set()
+            release.wait(3)
+            return self.market.account.return_value
+
+        def read_views():
+            try:
+                observed.extend((self.service.snapshot(), self.service.detail(self.task_id)))
+            finally:
+                read_finished.set()
+
+        self.market.account.side_effect = slow_account
+        worker = threading.Thread(target=self.tick)
+        reader = threading.Thread(target=read_views)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            reader.start()
+            self.assertTrue(read_finished.wait(1), "page is waiting for Binance")
+            overview, detail = observed
+            self.assertTrue(overview["reconciling"])
+            self.assertEqual(overview["last_reconciled_ms"], previous_time)
+            self.assertEqual(overview["account"]["equity"], 5000)
+            self.assertEqual(detail["task"]["id"], self.task_id)
+        finally:
+            release.set()
+            worker.join(2)
+            if reader.ident is not None:
+                reader.join(2)
+        self.assertEqual(self.service.snapshot()["last_reconciled_ms"], self.now)
+
+    def test_shutdown_deadline_does_not_wait_for_exchange_lock_or_close_its_database(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_execution_lock():
+            with self.service.lock:
+                entered.set()
+                release.wait(3)
+
+        worker = threading.Thread(target=hold_execution_lock)
+        self.service.worker = worker
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(self.service.close(deadline=time.monotonic() + .05))
+            self.assertTrue(self.service.snapshot()["shutting_down"])
+            self.assertTrue(worker.is_alive())
+            self.assertEqual(self.service.db.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
+        finally:
+            release.set()
+            worker.join(2)
+
+    def test_restart_reconciles_before_entry_and_presend_cancel_leaves_no_order(self):
+        self.close_service()
+        self.open_service()
+        self.tick()
+        self.market.ioc.assert_not_called()
+        self.market.ioc.side_effect = ExchangeRequestCancelled()
+        self.set_book("99.00")
+        self.tick()
+        self.market.ioc.assert_called_once()
+        detail = self.service.detail(self.task_id)
+        self.assertFalse(detail["task"]["has_pending_order"])
+        self.assertEqual(detail["task"]["signal"]["attempt"], 0)
 
     def test_sustained_flat_outage_queues_one_alert_and_one_recovery(self):
         self.service.tasks[self.task_id]["signal"] = None
@@ -329,11 +410,11 @@ class LiveExecutionTests(unittest.TestCase):
             "app.paper_trading.backend.live.send_message",
             side_effect=[None, None, None, WeComError("fixture timeout"), None],
         ) as send, patch.object(
-            self.service.closed, "wait", side_effect=lambda _: self.service.closed.set()
+            self.service.draining, "wait", side_effect=lambda _: self.service.draining.set()
         ):
             self.service._deliver()
             self.assertEqual(pending_notifications(), ["closed"])
-            self.service.closed.clear()
+            self.service.draining.clear()
             self.now += 60_000
             self.service._deliver()
         self.assertEqual(self.market.account.call_count, 3)
@@ -403,7 +484,7 @@ class LiveExecutionTests(unittest.TestCase):
         with patch(
             "app.paper_trading.backend.live.send_message",
             side_effect=[WeComError("fixture timeout"), WeComError("fixture timeout"), None],
-        ) as send, patch.object(self.service.closed, "wait", side_effect=lambda _: self.service.closed.set()):
+        ) as send, patch.object(self.service.draining, "wait", side_effect=lambda _: self.service.draining.set()):
             self.service._deliver()
 
         self.assertEqual(send.call_count, 3)
@@ -421,7 +502,7 @@ class LiveExecutionTests(unittest.TestCase):
             }, True)
 
         with patch("app.paper_trading.backend.live.send_message") as send, patch.object(
-            self.service.closed, "wait", side_effect=lambda _: self.service.closed.set()
+            self.service.draining, "wait", side_effect=lambda _: self.service.draining.set()
         ):
             self.service._deliver()
 

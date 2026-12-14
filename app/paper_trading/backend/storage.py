@@ -2,11 +2,27 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import tempfile
 import threading
 from pathlib import Path
+
+
+RETRY_LOG_TYPES = ("start_retry", "recovery_retry")
+RECOVERY_END_EVENTS = {
+    "history_replayed": "resolved_at_ms",
+    "ready": "resolved_at_ms",
+    "restored": "resolved_at_ms",
+    "paused": "interrupted_at_ms",
+    "stopped": "interrupted_at_ms",
+    "force_stopped": "interrupted_at_ms",
+    "error": "interrupted_at_ms",
+}
+RECOVERY_TYPES = RETRY_LOG_TYPES + tuple(RECOVERY_END_EVENTS)
+RECOVERY_TYPES_SQL = ", ".join("?" for _ in RECOVERY_TYPES)
+RECOVERY_END_TYPES_SQL = ", ".join("?" for _ in RECOVERY_END_EVENTS)
 
 
 def dumps(value):
@@ -51,30 +67,138 @@ class Store:
                 open_time_ms INTEGER NOT NULL, document TEXT NOT NULL,
                 PRIMARY KEY(task_id,open_time_ms)
             );
+            CREATE TABLE IF NOT EXISTS equity_points (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                time_s INTEGER NOT NULL,
+                equity REAL NOT NULL,
+                PRIMARY KEY(task_id,time_s)
+            ) WITHOUT ROWID;
         """)
         self.db.commit()
 
     def load_tasks(self):
         with self.lock:
-            return [(json.loads(doc), json.loads(state)) for doc, state in
-                    self.db.execute("SELECT document,state FROM tasks ORDER BY rowid")]
+            tasks = []
+            for identifier, document, state_json in self.db.execute(
+                    "SELECT id,document,state FROM tasks ORDER BY rowid"):
+                state = json.loads(state_json)
+                if "_bar_window" in state:
+                    window = state.pop("_bar_window")
+                    state["bars"] = self._load_bar_window(identifier, window)
+                if state.pop("_stored_equity", False):
+                    rows = self.db.execute("SELECT time_s,equity FROM equity_points WHERE task_id=? "
+                                           "ORDER BY time_s", (identifier,))
+                    state["equity"] = [{"time": stamp, "equity": equity} for stamp, equity in rows]
+                tasks.append((json.loads(document), state))
+            return tasks
+
+    def _load_bar_window(self, identifier, window):
+        if window is None:
+            return []
+        first, last, count = window
+        rows = self.db.execute(
+            "SELECT document FROM candles WHERE task_id=? AND open_time_ms BETWEEN ? AND ? "
+            "AND COALESCE(json_extract(document, '$.context_only'), 0)=0 ORDER BY open_time_ms",
+            (identifier, first, last),
+        )
+        bars = [json.loads(row[0]) for row in rows]
+        if len(bars) != count:
+            raise sqlite3.DatabaseError(f"模拟任务 {identifier} 的已确认 K 线检查点不完整")
+        return bars
 
     def save(self, task, state, events=(), candles=()):
-        # Snapshot + fills + account state + log events commit together.
+        # Callers keep state stable until the account and its series commit.
+        identifier = task["id"]
+        checkpoint = state.copy()
+        bars = checkpoint.pop("bars", None)
+        equity = checkpoint.pop("equity", None)
+        if bars is not None:
+            checkpoint["_bar_window"] = (
+                (bars[0]["open_time_ms"], bars[-1]["open_time_ms"], len(bars)) if bars else None
+            )
+        if equity is not None:
+            checkpoint["_stored_equity"] = True
         with self.lock, self.db:
+            prior = self.db.execute(
+                "SELECT json_extract(state, '$._bar_window[1]'), json_extract(state, '$._stored_equity') "
+                "FROM tasks WHERE id=?", (identifier,),
+            ).fetchone()
+            last_bar, equity_migrated = prior if prior else (None, False)
             self.db.execute("INSERT INTO tasks VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
                             "document=excluded.document,state=excluded.state",
-                            (task["id"], dumps(task), dumps(state)))
-            self._insert_events(task["id"], events)
+                            (identifier, dumps(task), dumps(checkpoint)))
+            if equity is not None:
+                self._save_equity_points(identifier, equity, equity_migrated)
+            self._insert_events(identifier, events)
+            candles_by_time = {bar["open_time_ms"]: bar for bar in candles}
+            for bar in reversed(bars or ()):
+                opened = bar["open_time_ms"]
+                if last_bar is not None and opened <= last_bar:
+                    break
+                candles_by_time[opened] = bar
             self.db.executemany("INSERT INTO candles VALUES(?,?,?) ON CONFLICT(task_id,open_time_ms) "
                                 "DO UPDATE SET document=excluded.document",
-                                [(task["id"], b["open_time_ms"], dumps(b)) for b in candles])
+                                [(identifier, opened, dumps(bar)) for opened, bar in candles_by_time.items()])
+
+    def _save_equity_points(self, identifier, curve, migrated):
+        if not migrated or not curve:
+            self.db.execute("DELETE FROM equity_points WHERE task_id=?", (identifier,))
+        if not curve:
+            return
+        earliest, latest = curve[0]["time"], curve[-1]["time"]
+        # The engine retains a rolling window. Updating and trimming it in the
+        # same transaction also allows the last second to be revised on replay.
+        self.db.execute("DELETE FROM equity_points WHERE task_id=? AND time_s<?", (identifier, earliest))
+        self.db.execute("DELETE FROM equity_points WHERE task_id=? AND time_s>?", (identifier, latest))
+        tail = self.db.execute("SELECT time_s,equity FROM equity_points WHERE task_id=? "
+                               "ORDER BY time_s DESC LIMIT 1", (identifier,)).fetchone()
+        changed = []
+        for point in reversed(curve):
+            stamp, value = point["time"], point["equity"]
+            if tail and stamp <= tail[0]:
+                if (stamp, value) == tail or stamp < tail[0]:
+                    break
+            if not math.isfinite(value):
+                raise ValueError("模拟任务权益点必须为有限值")
+            changed.append((identifier, stamp, value))
+        self.db.executemany("INSERT INTO equity_points VALUES(?,?,?) ON CONFLICT(task_id,time_s) "
+                            "DO UPDATE SET equity=excluded.equity", reversed(changed))
 
     def _insert_events(self, identifier, events):
-        self.db.executemany("INSERT INTO logs(task_id,time_ms,type,message,data) VALUES(?,?,?,?,?)",
-                            [(identifier, int(e.get("time_ms", 0)), e.get("type", "info"),
-                              str(e.get("message", "")), dumps(e.get("data", {})))
-                             for e in events])
+        for event in events:
+            stamp = int(event.get("time_ms", 0))
+            kind = event.get("type", "info")
+            message = str(event.get("message", ""))
+            data = event.get("data", {})
+            if kind in RECOVERY_TYPES:
+                latest = self.db.execute(
+                    f"SELECT id,type,data FROM logs WHERE task_id=? AND type IN ({RECOVERY_TYPES_SQL}) "
+                    "ORDER BY id DESC LIMIT 1", (identifier, *RECOVERY_TYPES),
+                ).fetchone()
+                if kind in RETRY_LOG_TYPES:
+                    data = {**data, "retry_count": 1, "first_failure_ms": stamp, "last_failure_ms": stamp}
+                    if latest and latest[1] == kind:
+                        previous = json.loads(latest[2])
+                        if "retry_count" in previous and previous.get("error") == data.get("error"):
+                            data.update(retry_count=previous["retry_count"] + 1,
+                                        first_failure_ms=previous["first_failure_ms"])
+                            self.db.execute("UPDATE logs SET message=?,data=? WHERE id=?",
+                                            (message, dumps(data), latest[0]))
+                            continue
+                elif latest and latest[1] in RETRY_LOG_TYPES:
+                    self._finish_retry_logs(identifier, RECOVERY_END_EVENTS[kind], stamp)
+            self.db.execute("INSERT INTO logs(task_id,time_ms,type,message,data) VALUES(?,?,?,?,?)",
+                            (identifier, stamp, kind, message, dumps(data)))
+
+    def _finish_retry_logs(self, identifier, field, stamp):
+        # Older rows and earlier recovery episodes keep their original history.
+        self.db.execute(
+            "UPDATE logs SET data=json_set(data, ?, ?) "
+            "WHERE task_id=? AND type IN (?, ?) AND json_type(data, '$.retry_count')='integer' "
+            "AND id > COALESCE((SELECT MAX(id) FROM logs WHERE task_id=? "
+            f"AND type IN ({RECOVERY_END_TYPES_SQL})), 0)",
+            (f"$.{field}", stamp, identifier, *RETRY_LOG_TYPES, identifier, *RECOVERY_END_EVENTS),
+        )
 
     def append_event(self, identifier, event):
         with self.lock, self.db:

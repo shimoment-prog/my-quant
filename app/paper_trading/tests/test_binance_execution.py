@@ -4,11 +4,14 @@ import hashlib
 import hmac
 import io
 import json
+from threading import Event
 import unittest
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 
-from app.paper_trading.backend.binance_execution import BinanceExecution, ExchangeError
+from app.paper_trading.backend.binance_execution import BinanceExecution, ExchangeError, ExchangeRequestCancelled
+from app.paper_trading.backend.market import _RequestWeightBudget
 
 
 def response(value, status=200):
@@ -41,6 +44,75 @@ def rejection(status, code):
 
 
 class BinanceExecutionTests(unittest.TestCase):
+    def test_shutdown_cancels_a_post_waiting_for_request_weight(self):
+        stop = Mock(spec=Event)
+        stop.is_set.return_value = False
+        stop.wait.return_value = True
+        budget = _RequestWeightBudget()
+        budget.defer(60)
+        exchange = OfflineExchange()
+        client = BinanceExecution("test-key", "test-secret", opener=exchange, stop_event=stop)
+
+        with patch("app.paper_trading.backend.binance_execution._REQUEST_WEIGHT_BUDGET", budget):
+            with self.assertRaises(ExchangeRequestCancelled) as raised:
+                client.reduce_market("ETHUSDT", "SELL", "0.001", "task:exit")
+
+        stop.wait.assert_called_once_with(1.0)
+        self.assertFalse(raised.exception.uncertain)
+        self.assertEqual(exchange.requests, [])
+
+    def test_shutdown_after_weight_acquisition_cancels_before_opening_request(self):
+        stop = Event()
+        exchange = OfflineExchange()
+        client = BinanceExecution("test-key", "test-secret", opener=exchange, stop_event=stop)
+        budget = Mock()
+        budget.acquire.side_effect = lambda weight, stop_event: stop_event.set()
+
+        with patch("app.paper_trading.backend.binance_execution._REQUEST_WEIGHT_BUDGET", budget):
+            with self.assertRaises(ExchangeRequestCancelled) as raised:
+                client.ioc("ETHUSDT", "BUY", "0.001", "1234", "task:entry")
+
+        self.assertFalse(raised.exception.uncertain)
+        self.assertEqual(exchange.requests, [])
+
+    def test_shutdown_drain_stops_new_entries_and_allows_protection_and_close(self):
+        closed = Event()
+        draining = Event()
+        draining.set()
+        exchange = OfflineExchange(response({"algoId": 1}), response({"orderId": 2}))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange,
+                                  stop_event=closed, entry_stop_event=draining)
+
+        with self.assertRaises(ExchangeRequestCancelled):
+            client.ioc("ETHUSDT", "BUY", "0.001", "1234", "task:entry")
+        self.assertEqual(client.protect("ETHUSDT", "SELL", None, "1200", "STOP_MARKET", "task:stop"),
+                         {"algoId": 1})
+        self.assertEqual(client.reduce_market("ETHUSDT", "SELL", "0.001", "task:exit"), {"orderId": 2})
+        closed.set()
+        with self.assertRaises(ExchangeRequestCancelled):
+            client.query_order("ETHUSDT", "task:exit")
+
+        self.assertEqual(len(exchange.requests), 2)
+
+    def test_shutdown_during_post_preserves_uncertain_timeout(self):
+        stop = Event()
+        exchange = Mock()
+
+        def timeout_after_open(request, *, timeout):
+            self.assertEqual(timeout, 6.0)
+            stop.set()
+            raise TimeoutError
+
+        exchange.open.side_effect = timeout_after_open
+        client = BinanceExecution("test-key", "test-secret", opener=exchange, stop_event=stop)
+
+        with self.assertRaises(ExchangeError) as raised:
+            client.reduce_market("ETHUSDT", "SELL", "0.001", "task:exit")
+
+        self.assertNotIsInstance(raised.exception, ExchangeRequestCancelled)
+        self.assertTrue(raised.exception.uncertain)
+        exchange.open.assert_called_once()
+
     def test_ioc_is_signed_and_keep_prices_in_decimal_notation(self):
         exchange = OfflineExchange(response({"status": "EXPIRED", "executedQty": "0.0004"}))
         client = BinanceExecution("test-key", "test-secret", opener=exchange)

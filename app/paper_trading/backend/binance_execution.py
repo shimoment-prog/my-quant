@@ -60,6 +60,27 @@ class ExchangeError(RuntimeError):
         self.uncertain = uncertain
 
 
+class ExchangeRequestCancelled(ExchangeError):
+    """The client skipped the request before attempting to contact Binance."""
+
+    def __init__(self):
+        super().__init__("执行服务正在停止，未发送币安请求")
+
+
+class _EntryRequestStop:
+    def __init__(self, closed, draining):
+        self.closed = closed
+        self.draining = draining
+
+    def is_set(self):
+        return self.closed.is_set() or self.draining.is_set()
+
+    def wait(self, timeout):
+        # Budget waits are bounded. An entry wakes immediately as soon as
+        # draining starts, and also checks for an independent final stop.
+        return self.closed.is_set() or self.draining.wait(timeout) or self.closed.is_set()
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, request, fp, code, msg, headers, new_url):
         return None
@@ -133,7 +154,8 @@ def _exchange_error(method, status=None, payload=None):
 
 
 class BinanceExecution:
-    def __init__(self, key, secret, environment="demo", *, timeout=6, opener=None):
+    def __init__(self, key, secret, environment="demo", *, timeout=6, opener=None, stop_event=None,
+                 entry_stop_event=None):
         if not isinstance(environment, str) or environment not in _ORIGINS:
             raise ValueError("币安环境必须为 demo 或 production")
         if (not isinstance(key, str) or not re.fullmatch(r"[!-~]+", key)
@@ -146,12 +168,21 @@ class BinanceExecution:
         self._key = key
         self._secret = secret.encode()
         self._timeout = float(timeout)
+        self._stop_event = stop_event
+        self._entry_stop_event = entry_stop_event if entry_stop_event is not None else stop_event
+        if stop_event is not None and entry_stop_event is not None:
+            self._entry_stop_event = _EntryRequestStop(stop_event, entry_stop_event)
         self._open = (opener or build_opener(ProxyHandler({}), _NoRedirect())).open
 
-    def _request(self, method, endpoint, params, *, signed=True, response_type=dict, weight=1):
+    def _request(self, method, endpoint, params, *, signed=True, response_type=dict, weight=1, entry=False):
         headers = {"User-Agent": "my-quant-execution/1.0", "Accept": "application/json"}
         params = dict(params)
-        _REQUEST_WEIGHT_BUDGET.acquire(weight)
+        stop_event = self._entry_stop_event if entry else self._stop_event
+        try:
+            _REQUEST_WEIGHT_BUDGET.acquire(weight, stop_event=stop_event)
+        except MarketDataError as exc:
+            # The budget only raises MarketDataError when its stop event cancels the wait.
+            raise ExchangeRequestCancelled() from exc
         if signed:
             params.update(recvWindow=5000, timestamp=time.time_ns() // 1_000_000)
             headers["X-MBX-APIKEY"] = self._key
@@ -168,6 +199,10 @@ class BinanceExecution:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         request = Request(url, data=body, headers=headers, method=method)
 
+        if stop_event is not None and stop_event.is_set():
+            raise ExchangeRequestCancelled()
+        # A request that has reached the opener can already have executed. A
+        # stop event must not turn its timeout into a known pre-send cancellation.
         try:
             with self._open(request, timeout=self._timeout) as response:
                 status = response.status
@@ -428,7 +463,7 @@ class BinanceExecution:
         }
         if position_side is not None and _position_side(position_side) != "BOTH":
             params["positionSide"] = position_side
-        return self._request("POST", "/fapi/v1/order", params)
+        return self._request("POST", "/fapi/v1/order", params, entry=True)
 
     def protect(self, symbol, side, qty, trigger, kind, client_id, *, position_side=None):
         if kind not in ("STOP_MARKET", "TAKE_PROFIT_MARKET"):

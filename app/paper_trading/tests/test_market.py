@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from app.paper_trading.backend.market import (
     BinancePublicClient, INTERVALS, MarketDataError, MarketFeed, map_message,
-    parse_kline, validate_candle, _RequestWeightBudget,
+    parse_kline, validate_candle, _AggTradeWindowExpired, _RequestWeightBudget,
 )
 
 
@@ -176,6 +176,16 @@ class RequestBudgetTests(unittest.TestCase):
         budget.acquire.assert_called_once_with(1)
         budget.defer.assert_called_once_with(7)
 
+    def test_only_retention_error_on_agg_trades_selects_an_archive(self):
+        for code, expected in [(-4166, _AggTradeWindowExpired), (-1121, MarketDataError)]:
+            with self.subTest(code=code), patch(MODULE + "._REQUEST_WEIGHT_BUDGET"), \
+                    patch(MODULE + ".urllib.request.urlopen", side_effect=urllib.error.HTTPError(
+                        "https://fapi.binance.com/fapi/v1/aggTrades", 400, "Bad Request", {},
+                        io.BytesIO(json.dumps({"code": code}).encode()))):
+                with self.assertRaises(expected) as error:
+                    BinancePublicClient().agg_trades("BTCUSDT", from_id=1)
+                self.assertIs(type(error.exception), expected)
+
 
 class RestTests(unittest.TestCase):
     def setUp(self):
@@ -306,14 +316,16 @@ class HistoricalTradeTests(unittest.TestCase):
         self.assertEqual([q["timestamp_ms"] for q in quotes], [100, 100, 200])
         self.assertTrue(all(q["historical"] and q["price"] == "100.00001" for q in quotes))
         self.assertEqual([call.args[1].get("fromId") for call in get.call_args_list], [None, 11, 13])
-        # A saved replay cutoff can be later than the last accepted trade.
-        # Earlier IDs are still validated, but not emitted a second time.
-        responses = [[self.row(15, 500)],
-                     [self.row(11, 98), self.row(12, 99)],
-                     [self.row(13, 100), self.row(14, 200), self.row(15, 500)]]
-        with patch.object(self.client, "_get", side_effect=responses):
-            quotes = list(self.client.iter_agg_trades("BTCUSDT", 100, 200, after_id=10))
-        self.assertEqual([q["trade_id"] for q in quotes], [13, 14])
+
+    def test_unseen_trade_older_than_saved_replay_cutoff_is_not_silently_skipped(self):
+        pages = [
+            [[self.row(15, 500)], [self.row(11, 98), self.row(12, 99)]],
+            [[self.row(11, 98)], [self.row(11, 98)]],
+        ]
+        for responses in pages:
+            with self.subTest(responses=responses), patch.object(self.client, "_get", side_effect=responses):
+                with self.assertRaisesRegex(MarketDataError, "时间早于已保存的补算位置"):
+                    list(self.client.iter_agg_trades("BTCUSDT", 100, 200, after_id=10))
 
     def test_time_seed_skips_empty_hour_and_checks_its_predecessor(self):
         start, end = 10, 3_600_030
@@ -363,6 +375,69 @@ class HistoricalTradeTests(unittest.TestCase):
             with self.subTest(responses=responses), patch.object(self.client, "_get", side_effect=responses):
                 with self.assertRaises(MarketDataError):
                     list(self.client.iter_agg_trades("BTCUSDT", 100, 200))
+
+    def test_time_seed_rejects_a_predecessor_in_an_earlier_empty_window(self):
+        start, end = 10, 3_600_030
+        responses = [[self.row(8, end + 100)], [],
+                     [self.row(5, 3_600_012)], [self.row(4, 3_600_008)]]
+        with patch.object(self.client, "_get", side_effect=responses):
+            with self.assertRaisesRegex(MarketDataError, "verify the beginning"):
+                list(self.client.iter_agg_trades("BTCUSDT", start, end))
+
+    def test_rest_to_archive_checks_overlap_then_resumes_from_the_next_id(self):
+        day = 86_400_000
+        recent = [
+            {"trade_id": identifier, "timestamp_ms": stamp, "price": "10",
+             "quantity": "2", "source": "rest_agg_trades"}
+            for identifier, stamp in [(11, day + 100), (12, day + 100), (13, day + 100), (14, 2 * day)]
+        ]
+        for price in ["10.00", "11"]:
+            with self.subTest(archive_price=price):
+                archived = [
+                    {**quote, "source": "binance_daily_agg_trades", "price": price}
+                    for quote in recent[:3]
+                ]
+                pages = [[recent[-1]], recent[:2], _AggTradeWindowExpired(), recent[2:]]
+                with patch.object(self.client, "agg_trades", side_effect=pages) as rest, \
+                        patch("app.paper_trading.backend.trade_archive.iter_daily_agg_trades",
+                              return_value=(quote for quote in archived)) as archive:
+                    quotes = self.client.iter_agg_trades("BTCUSDT", day + 100, 2 * day, after_id=10)
+                    self.assertEqual([next(quotes)["trade_id"] for _ in range(2)], [11, 12])
+                    if price == "11":
+                        with self.assertRaisesRegex(MarketDataError, "重叠成交不一致"):
+                            next(quotes)
+                    else:
+                        self.assertEqual([quote["trade_id"] for quote in quotes], [13, 14])
+                        self.assertEqual(rest.call_args.kwargs["from_id"], 13)
+                archive.assert_called_once_with("BTCUSDT", day, timeout=self.client.timeout, stop_event=None)
+
+    def test_archive_to_rest_rejects_a_disagreement_at_the_overlap(self):
+        day = 86_400_000
+        last = {"trade_id": 12, "timestamp_ms": day - 1, "price": "10", "quantity": "2",
+                "source": "binance_daily_agg_trades"}
+        latest = {"trade_id": 20_000, "timestamp_ms": day + 500, "price": "10", "source": "rest_agg_trades"}
+        pages = [[latest], [{**last, "source": "rest_agg_trades", "quantity": "3"}]]
+        with patch.object(self.client, "agg_trades", side_effect=pages), \
+                patch("app.paper_trading.backend.trade_archive.iter_daily_agg_trades",
+                      return_value=(quote for quote in [last])):
+            quotes = self.client.iter_agg_trades("BTCUSDT", day - 10, day + 500, after_id=11)
+            self.assertEqual(next(quotes)["trade_id"], 12)
+            with self.assertRaisesRegex(MarketDataError, "重叠成交不一致"):
+                next(quotes)
+
+    def test_archive_only_history_joins_rest_at_the_retention_boundary(self):
+        day = 86_400_000
+        last = {"trade_id": 12, "timestamp_ms": day - 1, "price": "10",
+                "source": "binance_daily_agg_trades"}
+        first_recent = {**last, "trade_id": 13, "timestamp_ms": day, "source": "rest_agg_trades"}
+        pages = [[first_recent], _AggTradeWindowExpired(), [first_recent]]
+        with patch.object(self.client, "agg_trades", side_effect=pages) as rest, \
+                patch("app.paper_trading.backend.trade_archive.iter_daily_agg_trades",
+                      return_value=(quote for quote in [last])) as archive:
+            quotes = list(self.client.iter_agg_trades("BTCUSDT", day - 10, 3 * day - 1, after_id=11))
+        self.assertEqual([quote["trade_id"] for quote in quotes], [12, 13])
+        archive.assert_called_once()
+        self.assertEqual([call.kwargs.get("from_id") for call in rest.call_args_list], [None, 12, 13])
 
     def test_verified_latest_id_makes_short_final_page_and_empty_new_range_complete(self):
         with patch.object(self.client, "_get", side_effect=[

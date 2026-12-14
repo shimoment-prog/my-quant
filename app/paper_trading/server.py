@@ -6,8 +6,11 @@ import argparse
 import csv
 import io
 import json
+import os
 import signal
+import sys
 import threading
+import time
 import urllib.parse
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -220,6 +223,8 @@ def handler_for(manager, port, live_service=None, *, alternate_live_service=None
                 service = live_service
             if service is None:
                 return self._send({"error": "此交易环境的服务不可用"}, 503)
+            if self.command != "GET" and service.draining.is_set():
+                return self._send({"error": "交易工作台正在关闭"}, 503)
             if connection:
                 return self._send(service.api_connection(body, save=len(parts) == 1))
             if self.command == "GET":
@@ -308,9 +313,9 @@ def main():
     import fcntl
 
     if __package__:
-        from .backend.live import LiveService
+        from .backend.live import LiveService, SHUTDOWN_TIMEOUT_SECONDS
     else:
-        from backend.live import LiveService
+        from backend.live import LiveService, SHUTDOWN_TIMEOUT_SECONDS
 
     with ExitStack() as resources:
         lock_file = resources.enter_context((args.runtime / "server.lock").open("a+"))
@@ -322,11 +327,27 @@ def main():
         resources.callback(store.close)
         manager = Manager(store)
         resources.callback(manager.shutdown)
+        live_services = []
+        shutdown_deadline = None
+
+        def close_live_services():
+            deadline = shutdown_deadline or time.monotonic() + SHUTDOWN_TIMEOUT_SECONDS
+            for service in live_services:
+                service.begin_shutdown()
+            stopped = [service.close(deadline=deadline) for service in live_services]
+            if not all(stopped):
+                # Keep the runtime lock until process exit. An in-flight request
+                # can still return, so do not close its DB or yield execution to
+                # another process while this process remains alive.
+                print("实盘退出等待超过时限，重启后将核对已保存的委托", file=sys.stderr, flush=True)
+                os._exit(0)
+
+        resources.callback(close_live_services)
         live_service = LiveService(args.runtime, manager)
-        resources.callback(live_service.close)
+        live_services.append(live_service)
         alternate_environment = "production" if live_service.environment == "demo" else "demo"
         alternate_service = LiveService(args.runtime, manager, environment=alternate_environment)
-        resources.callback(alternate_service.close)
+        live_services.append(alternate_service)
         httpd = resources.enter_context(
             ThreadingHTTPServer(("127.0.0.1", args.port),
                                 handler_for(manager, args.port, live_service, alternate_live_service=alternate_service))
@@ -334,7 +355,18 @@ def main():
         httpd.daemon_threads = True
 
         def stop(_signal, _frame):
-            threading.Thread(target=httpd.shutdown, daemon=True).start()
+            nonlocal shutdown_deadline
+            if shutdown_deadline is not None:
+                return
+            shutdown_deadline = time.monotonic() + SHUTDOWN_TIMEOUT_SECONDS
+
+            def stop_accepting():
+                for service in live_services:
+                    service.begin_shutdown()
+                manager.closed.set()
+                httpd.shutdown()
+
+            threading.Thread(target=stop_accepting, daemon=True).start()
 
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)

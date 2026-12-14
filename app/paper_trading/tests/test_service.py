@@ -16,6 +16,7 @@ from app.paper_trading.backend.service import Manager, MANUAL_TEMPLATE, DEFAULT_
 from app.paper_trading.backend.engine import PaperEngine, _hash_config, validate_config
 from app.paper_trading.backend.storage import Store
 from app.paper_trading.backend.market import MarketDataError
+from app.paper_trading.backend.trade_archive import TradeArchiveUnavailable
 from app.paper_trading.server import handler_for
 
 STEP = 60000
@@ -466,6 +467,49 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(len([event for event in self.store.logs(identifier) if event["type"] == "entry_fill"]), 1)
         self.assertEqual(len([event for event in self.store.logs(identifier) if event["type"] == "exit_fill"]), 1)
 
+    def test_interrupted_long_recovery_saves_only_complete_milliseconds_and_retries_suffix(self):
+        identifier = self.create()
+        self.ready(identifier)
+        rt = self.manager._get(identifier)
+        first_stamp = 201 * STEP + 1
+        second_stamp = 203 * STEP + 1
+        self.client.bars += [bar(200), bar(201, 101, 100), bar(202), bar(203, 101, 100)]
+        self.client.quotes += [trade_quote(101.01, first_stamp, 1), trade_quote(104, first_stamp, 2),
+                               trade_quote(101.01, second_stamp, 3), trade_quote(104, second_stamp + 1, 4)]
+        self.client.clock = 204 * STEP + 1
+        real_history = self.client.iter_agg_trades
+
+        def interrupted(*args, **kwargs):
+            for quote in real_history(*args, **kwargs):
+                if quote["trade_id"] == 4:
+                    raise MarketDataError("later trade page unavailable")
+                yield quote
+
+        with patch("app.paper_trading.backend.replay.CHECKPOINT_QUOTES", 1):
+            with patch.object(self.client, "iter_agg_trades", side_effect=interrupted):
+                self.assertFalse(self.manager._try_reconcile(rt))
+            # IDs 1 and 2 share a timestamp. ID 3 proved this group complete,
+            # but its own effects must remain private when page 4 fails.
+            stored_task, stored_state = next((task, state) for task, state in self.store.load_tasks()
+                                             if task["id"] == identifier)
+            self.assertEqual(stored_task["replay_cursor_ms"], first_stamp)
+            self.assertEqual(stored_task["status"], "paused")
+            self.assertEqual(stored_state["last_trade_id"], "2")
+            self.assertIsNone(stored_state["position"])
+            self.assertEqual(rt.engine.snapshot(), stored_state)
+            self.assertEqual([trade["entry_time_ms"] for trade in stored_state["trades"]], [first_stamp])
+            candles, _ = self.store.candles(identifier)
+            self.assertEqual(candles[-1]["open_time_ms"], 200 * STEP)
+
+            with patch.object(self.client, "iter_agg_trades", wraps=real_history) as retried_history:
+                self.manager._reconcile(rt)
+                self.assertEqual(retried_history.call_args.args[1], first_stamp)
+                self.assertEqual(retried_history.call_args.kwargs["after_id"], "2")
+        detail = self.manager.detail(identifier)
+        self.assertEqual([trade["entry_time_ms"] for trade in detail["trades"]], [first_stamp, second_stamp])
+        for kind in ("entry_fill", "exit_fill"):
+            self.assertEqual(len([event for event in detail["logs"] if event["type"] == kind]), 2)
+
     def replay_with_concurrent_control(self, action):
         identifier = self.create(); self.ready(identifier)
         rt = self.manager._get(identifier)
@@ -650,6 +694,67 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(data["task"]["status"], "paused")
         self.assertTrue(data["task"]["manual_paused"])
 
+    def test_required_archive_wait_pauses_recovery_and_throttles_live_gap_retries(self):
+        identifier = self.create()
+        self.open_position(identifier)
+        rt = self.manager._get(identifier)
+        before = time.monotonic()
+        with patch.object(self.client, "iter_agg_trades", side_effect=TradeArchiveUnavailable("archive missing")) as history:
+            self.event("connection", {"status": "connected", "message": "quote stream recovered"})
+            self.quote(90, 201 * STEP + 2, 3)
+            self.assertEqual(history.call_count, 1)
+        self.assertEqual(rt.task["status"], "paused")
+        self.assertTrue(rt.task["recovery_in_progress"])
+        self.assertIn("等待币安历史成交归档", rt.task["connection"]["message"])
+        self.assertGreaterEqual(rt.recovery_retry_at, before + 60)
+        self.assertIsNotNone(rt.engine.state["position"])
+
+    def test_recovery_retry_log_merges_current_errors_and_marks_them_resolved(self):
+        identifier = self.create()
+        self.ready(identifier)
+        rt = self.manager._get(identifier)
+        first_stamp = self.client.clock
+        with self.store.db:
+            self.store.db.execute(
+                "INSERT INTO logs(task_id,time_ms,type,message,data) VALUES(?,?,?,?,?)",
+                (identifier, first_stamp - 1, "recovery_retry", "旧版失败", '{"error":"connection reset"}'),
+            )
+
+        with patch.object(self.client, "iter_agg_trades", side_effect=MarketDataError("connection reset")):
+            self.assertFalse(self.manager._try_reconcile(rt))
+            self.store.append_event(identifier, self.manager._event("connection", "正在连接"))
+            self.client.clock += 5000
+            self.assertFalse(self.manager._try_reconcile(rt))
+        legacy, retry = reversed([event["data"] for event in self.store.logs(identifier)
+                                  if event["type"] == "recovery_retry"])
+        self.assertEqual(legacy, {"error": "connection reset"})
+        self.assertEqual(retry, {"error": "connection reset", "checkpoint_ms": rt.task["replay_cursor_ms"],
+                                 "retry_count": 2, "first_failure_ms": first_stamp,
+                                 "last_failure_ms": self.client.clock})
+
+        self.client.clock += 5000
+        with patch.object(self.client, "iter_agg_trades", side_effect=TradeArchiveUnavailable("archive missing")):
+            self.assertFalse(self.manager._try_reconcile(rt))
+        rt.recovery_retry_at = 0
+        self.client.clock += 5000
+        self.assertTrue(self.manager._try_reconcile(rt))
+        archive, reset, legacy = [event["data"] for event in self.store.logs(identifier)
+                                  if event["type"] == "recovery_retry"]
+        self.assertEqual(archive["retry_count"], 1)
+        self.assertEqual(archive["resolved_at_ms"], self.client.clock)
+        self.assertEqual(reset["resolved_at_ms"], self.client.clock)
+        self.assertNotIn("resolved_at_ms", legacy)
+        self.assertEqual(self.store.logs(identifier)[0]["type"], "auto_resumed")
+
+        self.client.clock += 5000
+        with patch.object(self.client, "iter_agg_trades", side_effect=MarketDataError("connection reset")):
+            self.assertFalse(self.manager._try_reconcile(rt))
+        last_retry = self.store.logs(identifier)[0]["data"]
+        self.assertEqual(last_retry["retry_count"], 1)
+        self.assertEqual(last_retry["first_failure_ms"], self.client.clock)
+        self.manager.action(identifier, "pause")
+        self.assertEqual(self.store.logs(identifier)[1]["data"]["interrupted_at_ms"], self.client.clock)
+
     def test_explicit_close_waits_for_history_then_fills_at_its_effective_time(self):
         identifier = self.create(); self.open_position(identifier)
         original_clock = self.client.server_time
@@ -681,7 +786,7 @@ class ServiceTests(unittest.TestCase):
         self.client.server_time = lambda: (_ for _ in ()).throw(MarketDataError("temporary startup reset"))
         retries = []
         with patch.object(Manager, "_schedule_start_retry",
-                          side_effect=lambda rt, restoring, lifecycle: retries.append(rt.task["id"])):
+                          side_effect=lambda rt, restoring, lifecycle, delay: retries.append(rt.task["id"])):
             other = Manager(self.store, self.client, Feed, online=True, event_workers=False)
             try:
                 deadline = time.monotonic() + 2

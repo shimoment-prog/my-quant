@@ -15,6 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from contextlib import closing
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -28,10 +30,17 @@ REST_URL = "https://fapi.binance.com"
 WEBSOCKET_URL = "wss://fstream.binance.com/stream?streams="
 LOGGER = logging.getLogger(__name__)
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_DAY_MS = INTERVAL_MS["1d"]
+_AGG_TRADE_REST_WINDOW_MS = 2 * _DAY_MS
+_ARCHIVE_TRADE_THRESHOLD = 10_000
 
 
 class MarketDataError(ValueError):
     """An upstream response is unavailable or not safe to use as market data."""
+
+
+class _AggTradeWindowExpired(MarketDataError):
+    """Binance no longer serves the requested trade or time from its REST window."""
 
 
 class _RequestWeightBudget:
@@ -247,6 +256,15 @@ class BinancePublicClient:
                     seconds = 60.0
                 _REQUEST_WEIGHT_BUDGET.defer(seconds)
                 retry_message = "; shared cooldown {}s".format(seconds)
+            if path == "/fapi/v1/aggTrades" and exc.code == 400 and exc.fp is not None:
+                try:
+                    payload = json.loads(exc.read(4096))
+                except (ValueError, OSError):
+                    payload = None
+                finally:
+                    exc.close()
+                if isinstance(payload, dict) and payload.get("code") == -4166:
+                    raise _AggTradeWindowExpired("币安逐笔成交接口只支持最近 48 小时（-4166）") from exc
             raise MarketDataError("Binance public HTTP {}: {}{}".format(
                 exc.code, exc.reason, retry_message)) from exc
         except (urllib.error.URLError, OSError, ValueError) as exc:
@@ -254,6 +272,8 @@ class BinancePublicClient:
                 raise
             raise MarketDataError("Binance public request failed: {}".format(exc)) from exc
         if isinstance(data, dict) and "code" in data:
+            if path == "/fapi/v1/aggTrades" and data["code"] == -4166:
+                raise _AggTradeWindowExpired("币安逐笔成交接口只支持最近 48 小时（-4166）")
             raise MarketDataError("Binance public error: {}".format(data.get("msg", data["code"])))
         return data
 
@@ -384,10 +404,13 @@ class BinancePublicClient:
                     raise MarketDataError("aggregate trade timestamps must not move backwards")
                 if start_ms is not None and not params["startTime"] <= timestamp_ms <= params["endTime"]:
                     raise MarketDataError("aggregate trade is outside the requested time window")
-                quotes.append({"price": _decimal(row["p"], "price"),
-                               "timestamp_ms": timestamp_ms, "event_time_ms": timestamp_ms,
-                               "trade_id": trade_id, "received_ms": received_ms,
-                               "source": "rest_agg_trades"})
+                quote = {"price": _decimal(row["p"], "price"),
+                         "timestamp_ms": timestamp_ms, "event_time_ms": timestamp_ms,
+                         "trade_id": trade_id, "received_ms": received_ms,
+                         "source": "rest_agg_trades"}
+                if "q" in row:
+                    quote["quantity"] = _decimal(row["q"], "quantity")
+                quotes.append(quote)
                 previous = trade_id
                 previous_time = timestamp_ms
         except (KeyError, TypeError) as exc:
@@ -396,15 +419,9 @@ class BinancePublicClient:
 
     def iter_agg_trades(self, symbol: str, start_ms: int, end_ms: int,
                         after_id: Optional[int] = None, stop_event=None) -> Iterator[Dict[str, Any]]:
-        """Stream a complete inclusive historical range in aggregate-trade order.
+        """Stream verified consecutive trades through an inclusive replay cutoff."""
+        from .trade_archive import TradeArchiveUnavailable, iter_daily_agg_trades
 
-        ``after_id`` is the last accepted aggregate-trade ID; subsequent trades
-        at the same millisecond remain eligible. A time-only start is located
-        in sub-hour windows, then its predecessor is checked before replay.
-        All following pages must be contiguous, through the cutoff or the
-        captured latest ID. An unavailable page must fail rather than silently
-        skip prices. Callers must replay on a copy and commit only on success.
-        """
         symbol = _symbol(symbol)
         start_ms, end_ms = _integer(start_ms, "start_ms"), _integer(end_ms, "end_ms")
         if start_ms > end_ms:
@@ -425,56 +442,133 @@ class BinancePublicClient:
         latest = fetch(limit=1)
         if len(latest) != 1:
             raise MarketDataError("cannot establish aggregate trade history endpoint")
-        latest_id, latest_time = latest[0]["trade_id"], latest[0]["timestamp_ms"]
+        latest_quote = latest[0]
+        latest_id, latest_time = latest_quote["trade_id"], latest_quote["timestamp_ms"]
         if after_id is not None and after_id > latest_id:
             raise MarketDataError("saved aggregate trade cursor exceeds exchange history")
-        if latest_time < start_ms or after_id == latest_id:
+        if after_id == latest_id or (after_id is None and latest_time < start_ms):
             return
 
         cursor = after_id + 1 if after_id is not None else None
-        batch = None
         previous_time = -1
-        if cursor is None:
-            window_start = start_ms
-            while window_start <= end_ms:
-                window_end = min(window_start + 3_600_000 - 1, end_ms)
-                batch = fetch(start_ms=window_start, end_ms=window_end)
-                if batch:
-                    break
-                window_start = window_end + 1
-            if not batch:
-                # Without an ID anchor, an empty historical range cannot be
-                # distinguished from silently unavailable exchange history.
-                raise MarketDataError("cannot verify empty aggregate trade history without an ID anchor")
-            cursor = batch[0]["trade_id"]
-            if cursor:
-                predecessor = fetch(from_id=cursor - 1, limit=1)
-                if (len(predecessor) != 1 or predecessor[0]["trade_id"] != cursor - 1
-                        or predecessor[0]["timestamp_ms"] >= start_ms):
-                    raise MarketDataError("cannot verify the beginning of aggregate trade history")
-                previous_time = predecessor[0]["timestamp_ms"]
+        archive_day = start_ms // _DAY_MS * _DAY_MS
+        unavailable_day = None
+        required = False
+        last_quote = None
+        reference_ms = max(latest_time, end_ms)
 
-        while cursor <= latest_id:
-            if batch is None:
-                batch = fetch(from_id=cursor)
-            if not batch:
-                raise MarketDataError("aggregate trade history ended before its verified endpoint")
+        def accept_batch(batch):
+            nonlocal cursor, previous_time, last_quote
             for quote in batch:
                 check_cancelled()
                 if quote["trade_id"] != cursor:
                     raise MarketDataError("aggregate trade history ID gap: expected {}, received {}".format(
                         cursor, quote["trade_id"]))
-                if quote["timestamp_ms"] < previous_time:
+                stamp = quote["timestamp_ms"]
+                if stamp < start_ms:
+                    raise MarketDataError(f"未回放成交 {cursor} 的时间早于已保存的补算位置，无法按顺序恢复账户")
+                if stamp < previous_time:
                     raise MarketDataError("aggregate trade history timestamps moved backwards")
-                if cursor > latest_id or quote["timestamp_ms"] > end_ms:
+                if cursor == latest_id and not self._same_aggregate_trade(latest_quote, quote):
+                    raise MarketDataError("aggregate trade history disagrees with the captured endpoint")
+                if stamp > end_ms:
                     return
-                previous_time = quote["timestamp_ms"]
+                previous_time = stamp
+                last_quote = quote
                 cursor += 1
-                if quote["timestamp_ms"] >= start_ms:
-                    yield dict(quote, historical=True)
+                yield dict(quote, historical=True)
                 if cursor > latest_id:
                     return
-            batch = None
+            return True
+
+        while cursor is None or cursor <= latest_id:
+            day = max(archive_day, max(start_ms, previous_time) // _DAY_MS * _DAY_MS)
+            full_day = day + _DAY_MS <= reference_ms
+            old = reference_ms - max(start_ms, previous_time, day) >= _AGG_TRADE_REST_WINDOW_MS
+            large = cursor is not None and latest_id - cursor + 1 > _ARCHIVE_TRADE_THRESHOLD
+            if (required or old or large) and full_day and day != unavailable_day:
+                rows = iter_daily_agg_trades(symbol, day, timeout=self.timeout, stop_event=stop_event)
+                try:
+                    with closing(rows):
+                        for quote in rows:
+                            quote_id, stamp = quote["trade_id"], quote["timestamp_ms"]
+                            if cursor is None:
+                                if stamp < start_ms:
+                                    last_quote = quote
+                                    continue
+                                cursor = quote_id if last_quote is None else last_quote["trade_id"] + 1
+                            if quote_id < cursor:
+                                if (last_quote is not None and quote_id == last_quote["trade_id"]
+                                        and not self._same_aggregate_trade(last_quote, quote)):
+                                    raise MarketDataError("币安历史归档和实时接口的重叠成交不一致")
+                                continue
+                            if not (yield from accept_batch((quote,))):
+                                return
+                except TradeArchiveUnavailable:
+                    if required:
+                        raise
+                    unavailable_day = day
+                else:
+                    if cursor is None and last_quote is not None:
+                        cursor = last_quote["trade_id"] + 1
+                    archive_day = day + _DAY_MS
+                    required = False
+                    continue
+
+            try:
+                if cursor is None:
+                    window_start = max(start_ms, archive_day)
+                    batch = self._time_anchored_trades(fetch, window_start, end_ms)
+                    cursor = batch[0]["trade_id"]
+                elif last_quote is not None and last_quote["source"] == "binance_daily_agg_trades":
+                    try:
+                        batch = fetch(from_id=cursor - 1)
+                    except _AggTradeWindowExpired:
+                        # The last archived trade may age out just before the next ID.
+                        batch = fetch(from_id=cursor)
+                    else:
+                        if not batch or not self._same_aggregate_trade(last_quote, batch[0]):
+                            raise MarketDataError("币安历史归档和实时接口的重叠成交不一致")
+                        if len(batch) == 1:
+                            batch = fetch(from_id=cursor)
+                        else:
+                            batch = batch[1:]
+                else:
+                    batch = fetch(from_id=cursor)
+            except _AggTradeWindowExpired as exc:
+                if not full_day or day == unavailable_day:
+                    day_label = datetime.fromtimestamp(day // 1000, timezone.utc).date().isoformat()
+                    raise TradeArchiveUnavailable(f"币安 {symbol} {day_label} UTC 日归档尚不可用") from exc
+                required = True
+                continue
+            if not batch:
+                raise MarketDataError("aggregate trade history ended before its verified endpoint")
+            if not (yield from accept_batch(batch)):
+                return
+
+    @staticmethod
+    def _time_anchored_trades(fetch, start_ms, end_ms):
+        boundary = start_ms
+        while start_ms <= end_ms:
+            window_end = min(start_ms + INTERVAL_MS["1h"] - 1, end_ms)
+            batch = fetch(start_ms=start_ms, end_ms=window_end)
+            if batch:
+                cursor = batch[0]["trade_id"]
+                if cursor:
+                    predecessor = fetch(from_id=cursor - 1, limit=1)
+                    if (len(predecessor) != 1 or predecessor[0]["trade_id"] != cursor - 1
+                            or predecessor[0]["timestamp_ms"] >= boundary):
+                        raise MarketDataError("cannot verify the beginning of aggregate trade history")
+                return batch
+            start_ms = window_end + 1
+        raise MarketDataError("cannot verify empty aggregate trade history without an ID anchor")
+
+    @staticmethod
+    def _same_aggregate_trade(first, second):
+        return (first["trade_id"] == second["trade_id"] and first["timestamp_ms"] == second["timestamp_ms"]
+                and Decimal(first["price"]) == Decimal(second["price"])
+                and ("quantity" not in first or "quantity" not in second
+                     or Decimal(first["quantity"]) == Decimal(second["quantity"])))
 
 
 class MarketFeed:

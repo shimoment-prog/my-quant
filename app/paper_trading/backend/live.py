@@ -11,12 +11,13 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, DecimalException
 from pathlib import Path
 
-from .binance_execution import BinanceExecution, ExchangeError
+from .binance_execution import BinanceExecution, ExchangeError, ExchangeRequestCancelled
 from .engine import KELTNER_STRATEGY_ID
 from .live_credentials import CredentialVault
 from .live_signals import LiveSignals
@@ -45,6 +46,8 @@ CROSS_ACCOUNT_FIELDS = ("availableBalance", "totalCrossWalletBalance", "totalCro
 LOGGER = logging.getLogger(__name__)
 ENVIRONMENTS = ("demo", "production")
 TRADE_NOTICES = {"entry_filled", "protection_confirmed", "closed"}
+SHUTDOWN_TIMEOUT_SECONDS = 15
+SHUTDOWN_DRAIN_SECONDS = 8
 
 
 class EntryRejected(ValueError):
@@ -133,12 +136,15 @@ class LiveService:
             startup_environment == "production" and os.getenv("QUANT_LIVE_ENABLE") == "1")
         self.enabled = exchange is not None and self.execution_allowed
         self.lock = threading.RLock()
+        self.draining = threading.Event()
         self.closed = threading.Event()
+        self.reconciling = threading.Event()
         self.started = False
         self.worker = None
         self.notifier = None
-        self.account = None
         self.connected = None
+        self.last_reconciled_ms = None
+        self._account_view = (None, None, None, "")
         self.last_account_exposed = None
         self.connection_failed_since_ms = None
         self.connection_alerted = False
@@ -153,7 +159,10 @@ class LiveService:
             self.wecom_webhook = self.wecom_webhook_path.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             self.wecom_webhook = None
-        self.db = sqlite3.connect(runtime / f"execution-{self.environment}.sqlite3", check_same_thread=False)
+        database_path = (runtime / f"execution-{self.environment}.sqlite3").resolve()
+        self._read_uri = database_path.as_uri() + "?mode=ro"
+        self.db = sqlite3.connect(database_path, check_same_thread=False)
+        self._db_closed = False
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
             PRAGMA journal_mode=WAL;
@@ -177,6 +186,8 @@ class LiveService:
             CREATE INDEX IF NOT EXISTS events_task ON events (task_id, id);
         """)
         self.tasks = {row["id"]: json.loads(row["body"]) for row in self.db.execute("SELECT * FROM jobs")}
+        self._startup_reconciliation = any(
+            task.get("control", task.get("status", "draft")) not in INACTIVE_TASKS for task in self.tasks.values())
         self.settings = {row["key"]: json.loads(row["body"]) for row in self.db.execute("SELECT * FROM settings")}
         self.connection_message = ""
         self.api_connections = {}
@@ -184,7 +195,7 @@ class LiveService:
             try:
                 credentials = self._load_credentials(environment)
                 if environment == self.environment and credentials and exchange is None:
-                    self._attach_exchange(credentials[0], BinanceExecution(*credentials, environment))
+                    self._attach_exchange(credentials[0], self._execution_client(credentials, environment))
                 self.api_connections[environment] = self._api_status(
                     environment, "unchecked" if credentials else "unconfigured",
                     "已保存，等待验证" if credentials else "请配置币安 API")
@@ -194,6 +205,10 @@ class LiveService:
                     self.connection_message = str(exc)
             if environment == self.environment and exchange is not None:
                 self.api_connections[environment] = self._api_status(environment, "unchecked", "等待验证")
+        self._account_view = (None, None, None, self.connection_message)
+
+    def _execution_client(self, credentials, environment):
+        return BinanceExecution(*credentials, environment, stop_event=self.closed, entry_stop_event=self.draining)
 
     def start(self):
         with self.lock:
@@ -201,7 +216,7 @@ class LiveService:
             self._start_workers()
 
     def _start_workers(self):
-        if self.started and self.enabled and self.worker is None and not self.closed.is_set():
+        if self.started and self.enabled and self.worker is None and not self.draining.is_set():
             self.worker = threading.Thread(target=self._run, name="binance-execution", daemon=True)
             self.worker.start()
             self.notifier = threading.Thread(target=self._deliver, name="execution-wecom", daemon=True)
@@ -210,14 +225,30 @@ class LiveService:
     def heartbeat(self):
         return {"heartbeat_ms": self.heartbeat_ms, "configured": self.enabled, "environment": self.environment}
 
-    def close(self):
-        with self.lock:
-            self.closed.set()
-        for worker in (self.worker, self.notifier):
-            if worker:
-                worker.join()
-        with self.lock:
-            self.db.close()
+    def begin_shutdown(self):
+        self.draining.set()
+
+    def close(self, *, deadline=None):
+        self.begin_shutdown()
+        deadline = time.monotonic() + SHUTDOWN_TIMEOUT_SECONDS if deadline is None else deadline
+        drain_until = deadline - (SHUTDOWN_TIMEOUT_SECONDS - SHUTDOWN_DRAIN_SECONDS)
+        workers = tuple(worker for worker in (self.worker, self.notifier) if worker)
+        for worker in workers:
+            worker.join(max(0, drain_until - time.monotonic()))
+        self.closed.set()
+        for worker in workers:
+            worker.join(max(0, deadline - time.monotonic()))
+        if any(worker.is_alive() for worker in workers):
+            return False
+        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            return False
+        try:
+            if not self._db_closed:
+                self.db.close()
+                self._db_closed = True
+            return True
+        finally:
+            self.lock.release()
 
     def _credential_source(self, environment):
         if environment == self.environment and self.uses_env:
@@ -244,7 +275,9 @@ class LiveService:
         self._setting("credential_id", marker)
         self.exchange = client
         self.enabled = self.execution_allowed
+        self.connected = self.last_reconciled_ms = None
         self.connection_message = ""
+        self._account_view = (None, None, None, "")
 
     def _api_status(self, environment, status, message, *, checked=False):
         source = self._credential_source(environment)
@@ -271,7 +304,7 @@ class LiveService:
                 credentials = (payload.get("api_key"), payload.get("api_secret"))
                 if any(not isinstance(value, str) or not 1 <= len(value) <= 256 for value in credentials):
                     raise ValueError("请填写 API Key 和 API Secret")
-                client = BinanceExecution(*credentials, environment)
+                client = self._execution_client(credentials, environment)
                 with self.lock:
                     self._check_key_replacement(environment, credentials[0])
             else:
@@ -281,7 +314,7 @@ class LiveService:
                     return self._set_api_status(environment, "unavailable", str(exc))
                 if credentials is None:
                     return self._set_api_status(environment, "unconfigured", "请配置币安 API")
-                client = BinanceExecution(*credentials, environment)
+                client = self._execution_client(credentials, environment)
             try:
                 self._probe(client)
             except ExchangeError as exc:
@@ -290,7 +323,7 @@ class LiveService:
                     return self._api_status(environment, "unavailable", str(exc), checked=True)
                 return self._set_api_status(environment, "unavailable", str(exc), checked=True)
             with self.lock:
-                if self.closed.is_set():
+                if self.draining.is_set():
                     raise ValueError("交易服务正在关闭")
                 if save:
                     self._check_key_replacement(environment, credentials[0])
@@ -319,8 +352,7 @@ class LiveService:
             return result
 
     def connection_status(self):
-        with self.lock:
-            return copy.deepcopy(self.api_connections[self.environment])
+        return copy.deepcopy(self.api_connections[self.environment])
 
     def configure_wecom(self, webhook):
         if isinstance(webhook, str):
@@ -389,11 +421,20 @@ class LiveService:
         except KeyError:
             raise KeyError("实盘任务不存在") from None
 
-    def _public(self, task):
+    @contextmanager
+    def _read_snapshot(self):
+        # A WAL reader sees committed data without waiting for the execution lock.
+        with closing(sqlite3.connect(self._read_uri, uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            yield db
+
+    def _public(self, task, *, db=None):
         fields = ("id", "source_task_id", "name", "symbol", "interval", "status", "config", "position",
                   "signal", "message", "updated_ms", "strategy", "control")
-        membership = self.db.execute("SELECT folder_id FROM task_folder_memberships WHERE task_id=?",
-                                     (task["id"],)).fetchone()
+        db = self.db if db is None else db
+        membership = db.execute("SELECT folder_id FROM task_folder_memberships WHERE task_id=?",
+                                (task["id"],)).fetchone()
         trade = task.get("trade") or {}
         manual_close = trade.get("manual_close") or {}
         return {**{key: copy.deepcopy(task.get(key)) for key in fields},
@@ -403,18 +444,23 @@ class LiveService:
                 "can_retry_close": bool(task.get("control") == "closing" and manual_close.get("retryable"))}
 
     def snapshot(self):
-        with self.lock:
+        with self._read_snapshot() as db:
+            reconciling = self.reconciling.is_set()
+            reconciled, account, connected, message = self._account_view
+            settings = {row["key"]: json.loads(row["body"]) for row in db.execute(
+                "SELECT key,body FROM settings WHERE key IN ('paused','limits')")}
+            tasks = db.execute("SELECT json_remove(body, '$.checkpoint', '$.trades') FROM jobs ORDER BY rowid")
             return {
                 "environment": self.environment, "configured": self.exchange is not None, "enabled": self.enabled,
                 "position_mode": ("hedge" if self.hedge_mode else "one_way") if self.hedge_mode is not None else None,
-                "paused": self.settings.get("paused", False), "account": copy.deepcopy(self.account),
-                "limits": self.settings.get("limits", {"max_notional": None, "daily_loss": None}),
-                "connected": self.connected, "message": self.connection_message,
-                "api_connection": copy.deepcopy(self.api_connections[self.environment]),
-                "api_connections": copy.deepcopy(self.api_connections),
+                "paused": settings.get("paused", False), "account": copy.deepcopy(account),
+                "limits": settings.get("limits", {"max_notional": None, "daily_loss": None}),
+                "connected": connected, "message": message, "last_reconciled_ms": reconciled,
+                "reconciling": reconciling, "shutting_down": self.draining.is_set(),
+                "api_connection": self.connection_status(), "api_connections": copy.deepcopy(self.api_connections),
                 "notifications": {"wecom_configured": bool(self.wecom_webhook)},
-                "tasks": [self._public(task) for task in self.tasks.values()],
-                "folders": [dict(row) for row in self.db.execute("SELECT id,name FROM task_folders ORDER BY rowid")],
+                "tasks": [self._public(json.loads(row[0]), db=db) for row in tasks],
+                "folders": [dict(row) for row in db.execute("SELECT id,name FROM task_folders ORDER BY rowid")],
             }
 
     def save_task_folder(self, name, identifier=None):
@@ -457,18 +503,17 @@ class LiveService:
         return {"id": identifier, "folder_id": folder_id}
 
     def detail(self, identifier):
-        with self.lock:
-            task = self._get(identifier)
-            signal_engine = self.series.get(identifier)
-            if signal_engine:
-                chart = signal_engine.chart()
-            else:
-                chart = LiveSignals.saved_chart(task.get("checkpoint"))
-            events = self.db.execute("SELECT * FROM events WHERE task_id=? OR task_id IS NULL ORDER BY id DESC LIMIT 150",
-                                     (identifier,))
+        with self._read_snapshot() as db:
+            row = db.execute("SELECT body FROM jobs WHERE id=?", (identifier,)).fetchone()
+            if row is None:
+                raise KeyError("实盘任务不存在")
+            task = json.loads(row["body"])
+            chart = LiveSignals.saved_chart(task.get("checkpoint"))
+            events = db.execute("SELECT * FROM events WHERE task_id=? OR task_id IS NULL ORDER BY id DESC LIMIT 150",
+                                (identifier,))
             return {
-                "task": self._public(task), "bars": chart["candles"], "indicators": chart["indicators"],
-                "trades": copy.deepcopy(task["trades"] + ([task["trade"]] if task.get("trade") else [])),
+                "task": self._public(task, db=db), "bars": chart["candles"], "indicators": chart["indicators"],
+                "trades": task["trades"] + ([task["trade"]] if task.get("trade") else []),
                 "events": [{"time_ms": row["time_ms"], "type": row["type"], "message": row["message"],
                             "data": json.loads(row["data"])} for row in events],
             }
@@ -650,37 +695,44 @@ class LiveService:
         return [row for row in orders if row["positionSide"] == position_side]
 
     def _run(self):
-        while not self.closed.is_set():
+        while not self.draining.is_set():
             try:
                 self.tick()
                 self.heartbeat_ms = self.clock()
             except Exception:
                 LOGGER.exception("execution tick failed")
-            self.closed.wait(3)
+            self.draining.wait(3)
 
     def tick(self):
         with self.lock:
-            if not self.enabled:
+            if not self.enabled or self.draining.is_set():
                 return
             jobs = [task for task in self.tasks.values() if task["control"] not in INACTIVE_TASKS]
             if not jobs:
                 return
-            self._connection_supervised(jobs)
+            self.reconciling.set()
+            try:
+                self._connection_supervised(jobs)
+            finally:
+                self.reconciling.clear()
 
     def _connection_supervised(self, jobs):
         account_error = None
         try:
             account = self._account_snapshot()
+        except ExchangeRequestCancelled:
+            return
         except (ExchangeError, ValueError, KeyError, DecimalException) as exc:
             account_error = str(exc)
             account = None
-            self.account = None
         task_errors = []
         for task in jobs:
-            if self.closed.is_set():
+            if self.draining.is_set():
                 return
             try:
                 self._tick_task(task, account)
+            except ExchangeRequestCancelled:
+                return
             except (ExchangeError, ValueError, KeyError, DecimalException) as exc:
                 task_errors.append(str(exc))
                 if task["control"] == "running":
@@ -692,9 +744,10 @@ class LiveService:
                 LOGGER.exception("execution task failed")
                 if task["control"] == "running":
                     self._state(task, "recovering", "程序处理异常，暂停开仓")
-        self._record_connection(account_error or next(iter(task_errors), ""), jobs)
+        if not self.draining.is_set():
+            self._record_connection(account_error or next(iter(task_errors), ""), jobs, account)
 
-    def _record_connection(self, message, jobs):
+    def _record_connection(self, message, jobs, account):
         connected = not message
         if connected:
             if self.connected is False:
@@ -703,6 +756,8 @@ class LiveService:
                                   notify=self.connection_alerted)
             self.connection_failed_since_ms = None
             self.connection_alerted = False
+            self.last_reconciled_ms = self.clock()
+            self._startup_reconciliation = False
         else:
             now = self.clock()
             first_failure = self.connection_failed_since_ms is None
@@ -722,6 +777,8 @@ class LiveService:
                 self.connection_alerted = True
         self.connected = connected
         self.connection_message = message
+        previous_account = self._account_view[1]
+        self._account_view = (self.last_reconciled_ms, account if connected else previous_account, connected, message)
 
     def _account_snapshot(self):
         account = self.exchange.account()
@@ -741,7 +798,7 @@ class LiveService:
         daily = sum((decimal(item["income"]) for item in relevant if item["asset"] == "USDT"), Decimal(0))
         unknown_fee = any(item["asset"] != "USDT" and decimal(item["income"]) for item in relevant)
         asset = usdt_asset(account)
-        self.account = {
+        contract_account = {
             "available": float(decimal(asset["availableBalance"])),
             "equity": float(decimal(asset["marginBalance"])),
             "notional": float(notional), "daily_pnl": float(daily), "daily_pnl_complete": not unknown_fee,
@@ -750,9 +807,9 @@ class LiveService:
             available, wallet, upnl, maintenance = (decimal(account[key]) for key in CROSS_ACCOUNT_FIELDS)
             if maintenance < 0:
                 raise ValueError("币安全仓维持保证金无效")
-            self.account["cross"] = {"available": float(available), "equity": float(wallet + upnl),
-                                     "maintenance": float(maintenance)}
-        return self.account
+            contract_account["cross"] = {"available": float(available), "equity": float(wallet + upnl),
+                                         "maintenance": float(maintenance)}
+        return contract_account
 
     def _tick_task(self, task, account):
         symbol = task["symbol"]
@@ -806,7 +863,7 @@ class LiveService:
             return
         if task.get("order"):
             return
-        if self.closed.is_set():
+        if self.draining.is_set():
             return
         if account is None:
             self._state(task, "recovering", "账户对账未完成")
@@ -921,6 +978,8 @@ class LiveService:
         mark = decimal(mark_data["markPrice"])
         if self._round_reached_exit(signal, mark, history):
             self._discard_signal(task, "本轮已触及原止盈或止损，信号结束")
+            return
+        if self._startup_reconciliation or self.draining.is_set():
             return
         limits = self.settings["limits"]
         account = self._account_snapshot()
@@ -1105,6 +1164,8 @@ class LiveService:
             raise EntryRejected("原止损与估算强平价间的缓冲不足")
 
     def _submit_entry(self, task, signal, quantity, price, budget, position_side):
+        if self.draining.is_set():
+            return
         side = "BUY" if signal["side"] == "long" else "SELL"
         signal["attempt"] += 1
         client_id = "qe" + uuid.uuid4().hex
@@ -1112,8 +1173,15 @@ class LiveService:
                          "margin": str(budget / signal["config"]["leverage"]), "sent_ms": self.clock()}
         self._save(task)
         try:
+            if self.draining.is_set():
+                raise ExchangeRequestCancelled()
             order = self.exchange.ioc(task["symbol"], side, quantity, price, client_id,
                                       **self._position_side_args(position_side))
+        except ExchangeRequestCancelled:
+            task["order"] = None
+            signal["attempt"] -= 1
+            self._save(task)
+            return
         except ExchangeError as exc:
             if exc.uncertain:
                 self._state(task, "recovering", "提交结果待核对，暂停开仓", "order_uncertain", notify=True)
@@ -1253,6 +1321,8 @@ class LiveService:
                 trade[id_field + "_confirmed"] = True
                 if id_field == "stop_id":
                     self._save(task)
+            except ExchangeRequestCancelled:
+                raise
             except (ExchangeError, ValueError):
                 if not trade.get("protection_alert"):
                     trade["protection_alert"] = True
@@ -1354,6 +1424,10 @@ class LiveService:
                 task["symbol"], "SELL" if amount > 0 else "BUY", abs(amount), identifier,
                 **self._position_side_args(trade.get("position_side")),
             )
+        except ExchangeRequestCancelled:
+            del trade["manual_close"]
+            self._state(task, "closing", "等待恢复后提交市价平仓")
+            raise
         except ExchangeError as exc:
             if exc.uncertain:
                 self._state(task, "closing", "平仓委托结果待核对", "close_uncertain", notify=True)
@@ -1397,6 +1471,10 @@ class LiveService:
         self._block(task, "止损异常，尝试应急减仓", "protection_failed")
         try:
             self.exchange.reduce_market(task["symbol"], "SELL" if amount > 0 else "BUY", abs(amount), client_id, **side_args)
+        except ExchangeRequestCancelled:
+            del trade["emergency_id"]
+            self._save(task)
+            raise
         except ExchangeError as exc:
             if not exc.uncertain:
                 trade.pop("emergency_id", None)
@@ -1479,8 +1557,10 @@ class LiveService:
             self.db.execute("UPDATE events SET data=? WHERE id=?", (json.dumps(details, ensure_ascii=False), row["id"]))
 
     def _deliver(self):
-        while not self.closed.is_set():
+        while not self.draining.is_set():
             with self.lock:
+                if self.draining.is_set():
+                    return
                 row = self.db.execute(
                     "SELECT * FROM events WHERE delivery='pending' AND retry_ms<=? ORDER BY id LIMIT 1", (self.clock(),)
                 ).fetchone()
@@ -1489,10 +1569,10 @@ class LiveService:
                 exchange = self.exchange
                 webhook = self.wecom_webhook
             if not row:
-                self.closed.wait(2)
+                self.draining.wait(2)
                 continue
             if not webhook:
-                self.closed.wait(10)
+                self.draining.wait(10)
                 continue
             details = json.loads(row["data"])
             if row["type"] in TRADE_NOTICES:
@@ -1501,6 +1581,8 @@ class LiveService:
             else:
                 message = live_event_message(self.environment, row["type"], row["message"], row["time_ms"],
                                              task_view, details)
+            if self.draining.is_set():
+                return
             try:
                 send_message(webhook, message)
             except WeComError:

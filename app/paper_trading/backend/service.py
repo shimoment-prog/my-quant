@@ -14,9 +14,11 @@ from .engine import (CODE_STRATEGY_ID, KELTNER_DEFAULTS, KELTNER_STRATEGY_ID,
                      INTERVAL_MS, PaperEngine, validate_config, validate_manual, validate_task_name)
 from .market import BinancePublicClient, MarketFeed, MarketDataError
 from .replay import replay, apply_control
+from .trade_archive import TradeArchiveUnavailable
 from .wecom import WeComError, entry_message, entry_signal_expiry_ms, send_message, validate_webhook
 
 LOGGER = logging.getLogger(__name__)
+ARCHIVE_RETRY_SECONDS = 60
 
 DEFAULT_ACCOUNT = {"initial_capital": 10000, "sizing": "margin", "order_amount": 200,
                    "leverage": 10, "fee_percent": .05, "slippage_ticks": 0}
@@ -76,7 +78,7 @@ class Runtime:
         self.start_retry_scheduled = False
         self.deleted = False
         self.wecom_revision = 0
-        self.chart_dirty = copy.deepcopy(self.engine.state["bars"])
+        self.chart_dirty = []
 
 
 class ReplayCancellation:
@@ -366,7 +368,7 @@ class Manager:
                 return
             task = rt.task if task is None else task
             task["display_partial"] = copy.deepcopy(rt.partial)
-            self.store.save(task, rt.engine.snapshot(), events, rt.chart_dirty)
+            self.store.save(task, rt.engine.state, events, rt.chart_dirty)
             rt.chart_dirty = []
             rt.last_save = time.monotonic()
             if events:
@@ -546,7 +548,7 @@ class Manager:
                                                                    "end_action": None},
                             connection={"status": "connecting", "message": "正在从任务结束检查点恢复" if restoring else "正在初始化行情",
                                         "last_event_ms": None})
-                self.store.save(task, engine.snapshot(), [self._event(
+                self.store.save(task, engine.state, [self._event(
                     "restarted", "正在从结束检查点补算历史成交、K线与账户" if restoring else "正在按原任务配置初始化行情",
                     {"checkpoint_ms": task.get("replay_cursor_ms")})], rt.chart_dirty)
                 rt.task, rt.engine = task, engine
@@ -565,7 +567,7 @@ class Manager:
                             replay_controls=[], display_partial=copy.deepcopy(rt.partial))
                 self._mark_stopped(task, "force")
                 task["connection"]["message"] = "已强制结束，保留账户检查点与持仓"
-                self.store.save(task, rt.engine.snapshot(), [self._event(
+                self.store.save(task, rt.engine.state, [self._event(
                     "force_stopped", "已强制结束，保留最后确认的账户、策略状态和持仓",
                     {"checkpoint_ms": task["stop_checkpoint_ms"], "stopped_at_ms": task["stopped_at_ms"]})],
                     rt.chart_dirty)
@@ -671,13 +673,13 @@ class Manager:
         threading.Thread(target=self._start, args=(rt, restoring, lifecycle),
                          name="start-" + rt.task["id"][:8], daemon=True).start()
 
-    def _schedule_start_retry(self, rt, restoring, lifecycle):
+    def _schedule_start_retry(self, rt, restoring, lifecycle, delay):
         with rt.lock:
             if not self._is_current(rt, lifecycle) or rt.start_retry_scheduled or rt.task["status"] in {"draft", "stopped"}:
                 return
             rt.start_retry_scheduled = True
         def retry():
-            if self.closed.wait(5):
+            if self.closed.wait(delay):
                 return
             with rt.lock:
                 if not self._is_current(rt, lifecycle):
@@ -735,7 +737,7 @@ class Manager:
                     rt.task["replay_baseline_ms"] = server_now
                     self._save(rt, events)
             else:
-                self._reconcile(rt, server_now, "后台重启或任务恢复", lifecycle=lifecycle)
+                self._reconcile(rt, server_now, "后台重启或任务恢复", lifecycle=lifecycle, await_feed=True)
                 with rt.lock:
                     if not self._is_current(rt, lifecycle) or rt.task["status"] == "stopped":
                         return
@@ -751,6 +753,9 @@ class Manager:
             self._attach(rt, lifecycle)
         except MarketDataError as exc:
             if not self.closed.is_set():
+                archive_pending = isinstance(exc, TradeArchiveUnavailable)
+                delay = ARCHIVE_RETRY_SECONDS if archive_pending else 5
+                message = "等待币安历史成交归档" if archive_pending else "初始化或恢复行情暂时失败"
                 with rt.lock:
                     if not self._is_current(rt, lifecycle) or rt.task["status"] in {"draft", "stopped"}:
                         return
@@ -760,17 +765,17 @@ class Manager:
                         self._save(rt)
                         return
                     rt.task["recovery_in_progress"] = True
-                    rt.task["connection"] = {"status": "recovering", "message": "初始化/恢复行情暂时失败，将自动重试：" + str(exc),
+                    rt.task["connection"] = {"status": "recovering", "message": f"{message}，{delay} 秒后自动重试。{exc}",
                                               "last_event_ms": now_ms()}
                     self._sync_status(rt)
-                    events = []  # Preserve the checkpoint and pending strategy state for retry.
-                    self._save(rt, events + [self._event("start_retry", "行情请求暂时失败，5秒后自动重试", {"error": str(exc)})])
-                self._schedule_start_retry(rt, restoring, lifecycle)
+                    self._save(rt, [self._event("start_retry", f"{message}，{delay} 秒后自动重试",
+                                                {"error": str(exc), "checkpoint_ms": rt.task.get("replay_cursor_ms")})])
+                self._schedule_start_retry(rt, restoring, lifecycle, delay)
         except Exception as exc:
             if not self.closed.is_set():
                 self._fail(rt, str(exc), lifecycle)
 
-    def _reconcile(self, rt, server_now=None, reason="实时行情断线恢复", lifecycle=None):
+    def _reconcile(self, rt, server_now=None, reason="实时行情断线恢复", lifecycle=None, *, await_feed=False):
         # Only one replay can own an account. HTTP controls remain responsive
         # while public history is fetched; they are queued with effective times.
         with rt.lock:
@@ -796,51 +801,62 @@ class Manager:
             horizon = self.client.server_time() if server_now is None else server_now
             if horizon < cursor:
                 raise MarketDataError("交易所时间早于账户恢复游标，等待时钟恢复")
+
+            def replay_progress(stamp, count):
+                return {"from_ms": cursor, "through_ms": stamp, "target_ms": horizon, "quotes": count}
+
             def progress(stamp, count):
                 with rt.lock:
                     if self._is_current(rt, lifecycle) and generation == rt.replay_generation and not rt.task["manual_paused"]:
-                        rt.task["replay_progress"] = {"from_ms": cursor, "through_ms": stamp,
-                                                      "target_ms": horizon, "quotes": count}
+                        rt.task["replay_progress"] = replay_progress(stamp, count)
+
+            def commit(result, *, complete=False):
+                with rt.lock:
+                    if not self._is_current(rt, lifecycle) or rt.task["status"] in {"draft", "stopped"}:
+                        if complete:
+                            return False
+                        raise MarketDataError("任务状态已更新，保留上次已提交的账户状态")
+                    if generation != rt.replay_generation or rt.task["manual_paused"]:
+                        raise MarketDataError("暂停或恢复操作已更新，保留上次已提交的账户状态")
+                    through_ms = result["through_ms"]
+                    applied = set(result["applied_controls"])
+                    remaining = [item for item in rt.task["replay_controls"] if item["id"] not in applied]
+                    if any(item["time_ms"] <= (horizon if complete else through_ms) for item in remaining):
+                        raise MarketDataError("恢复中新增操作落在本轮历史内，将按操作时点重新补算")
+                    task = copy.deepcopy(rt.task)
+                    task.update(execution_policy=copy.deepcopy(result["policy"]), replay_controls=remaining,
+                                replay_cursor_ms=through_ms, last_bar_time_ms=engine.state["last_bar_close_ms"],
+                                last_quote_time_ms=engine.state["last_quote_timestamp_ms"],
+                                recovery_in_progress=not complete or await_feed,
+                                replay_progress=None if complete else replay_progress(through_ms, result["quote_count"]))
+                    events = list(result["events"])
+                    if complete:
+                        task["recovery_requires_review"] = False
+                        task["last_replay"] = {"from_ms": cursor, "through_ms": through_ms,
+                            "completed_at_ms": now_ms(), "quotes": result["quote_count"], "bars": result["bar_count"]}
+                        if result["stopped"]:
+                            self._mark_stopped(task)
+                            task["connection"]["message"] = "历史补算已完成，任务已结束"
+                        events.append(self._event("history_replayed", "历史成交与K线已补算，账户及交易记录已同步", task["last_replay"]))
+                        if result["bar_count"]:
+                            events.append(self._event("data_gap", "已按真实历史成交补齐%d根K线及对应账户变动" % result["bar_count"]))
+                        if not await_feed and not task.get("end_requested") and task["status"] != "error":
+                            events.append(self._event("auto_resumed", "历史账户已补齐，继续实时模拟"))
+                    # Save the trade-ID cursor, account, logs and candles atomically.
+                    # The private engine keeps running after an intermediate commit.
+                    saved_engine = engine if complete else PaperEngine(task["config"], engine.state)
+                    self.store.save(task, saved_engine.state, events, rt.chart_dirty + result["candles"])
+                    rt.task, rt.engine = task, saved_engine
+                    rt.chart_dirty = []
+                    rt.last_save = time.monotonic()
+                    if rt.partial and rt.partial["open_time_ms"] < saved_engine.state["last_bar_close_ms"]:
+                        rt.partial = None
+                    self._sync_status(rt)
+                    return task["status"] == "stopped"
+
             result = replay(engine, self.client, cursor, horizon, after_id, policy, controls,
-                            ReplayCancellation(self.closed, rt, generation), now_ms(), progress)
-            with rt.lock:
-                if not self._is_current(rt, lifecycle):
-                    return
-                if generation != rt.replay_generation:
-                    raise MarketDataError("暂停或恢复操作已更新，本轮补算副本已丢弃")
-                if self.closed.is_set() or rt.deleted or rt.task["status"] in {"draft", "stopped"} or rt.task["manual_paused"]:
-                    return
-                # Commands issued during the fetch are newer than its fixed
-                # horizon. Apply those after the historical account is caught up.
-                applied = set(result["applied_controls"])
-                remaining = [item for item in rt.task["replay_controls"] if item["id"] not in applied]
-                if any(item["time_ms"] <= horizon for item in remaining):
-                    raise MarketDataError("恢复中新增操作落在本轮历史内，将按操作时点重新补算")
-                task = copy.deepcopy(rt.task)
-                task.update(execution_policy=result["policy"], replay_controls=remaining, replay_cursor_ms=result["through_ms"],
-                            last_bar_time_ms=engine.state["last_bar_close_ms"],
-                            last_quote_time_ms=engine.state["last_quote_timestamp_ms"],
-                            recovery_in_progress=False, recovery_requires_review=False, replay_progress=None)
-                task["last_replay"] = {"from_ms": cursor, "through_ms": result["through_ms"],
-                    "completed_at_ms": now_ms(), "quotes": result["quote_count"], "bars": len(result["candles"])}
-                if result["stopped"]:
-                    self._mark_stopped(task)
-                    task["connection"]["message"] = "历史补算已完成，任务已结束"
-                events = result["events"] + [self._event("history_replayed", "历史成交与K线已补算，账户及交易记录已同步", task["last_replay"])]
-                if result["candles"]:
-                    events.append(self._event("data_gap", "已按真实历史成交补齐%d根K线及对应账户变动" % len(result["candles"])))
-                if not task["manual_paused"] and not task.get("end_requested") and task["status"] != "error":
-                    events.append(self._event("auto_resumed", "历史账户已补齐，继续实时模拟"))
-                # SQLite snapshot, candles and all trade logs commit atomically.
-                # A failed save leaves the in-memory checkpoint untouched.
-                self.store.save(task, engine.snapshot(), events, rt.chart_dirty + result["candles"])
-                rt.task, rt.engine = task, engine
-                rt.chart_dirty = []
-                rt.last_save = time.monotonic()
-                if rt.partial and rt.partial["open_time_ms"] < engine.state["last_bar_close_ms"]:
-                    rt.partial = None
-                self._sync_status(rt)
-            if rt.task["status"] == "stopped":
+                            ReplayCancellation(self.closed, rt, generation), now_ms(), progress, commit)
+            if commit(result, complete=True):
                 self._detach(rt, lifecycle)
 
     def _attach(self, rt, lifecycle=None):
@@ -916,6 +932,9 @@ class Manager:
 
     def _try_reconcile(self, rt, connection=None, lifecycle=None):
         lifecycle = rt.lifecycle if lifecycle is None else lifecycle
+        with rt.lock:
+            if rt.task["connection"].get("waiting_for_archive") and time.monotonic() < rt.recovery_retry_at:
+                return False
         try:
             self._reconcile(rt, lifecycle=lifecycle)
             with rt.lock:
@@ -934,11 +953,16 @@ class Manager:
                 if connection is not None:
                     rt.task["connection"] = {"source": connection.get("source", "binance_ws"),
                                               "last_event_ms": connection.get("received_ms", now_ms())}
-                rt.task["connection"].update(status="recovering", message="行情已重连，正在重试补齐历史成交与K线：" + str(exc))
+                archive_pending = isinstance(exc, TradeArchiveUnavailable)
+                delay = ARCHIVE_RETRY_SECONDS if archive_pending else 5
+                message = "等待币安历史成交归档" if archive_pending else "行情补齐请求暂时失败"
+                rt.task["connection"].update(status="recovering", waiting_for_archive=archive_pending,
+                                              message=f"{message}，{delay} 秒后自动重试。{exc}")
                 rt.task["recovery_in_progress"] = True
-                rt.recovery_retry_at = time.monotonic() + 5
+                rt.recovery_retry_at = time.monotonic() + delay
                 self._sync_status(rt)
-                events = [self._event("recovery_retry", "行情补齐请求暂时失败，将自动重试", {"error": str(exc)})]
+                events = [self._event("recovery_retry", f"{message}，{delay} 秒后自动重试",
+                                      {"error": str(exc), "checkpoint_ms": rt.task.get("replay_cursor_ms")})]
                 self._save(rt, events)
             return False
 

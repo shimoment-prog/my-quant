@@ -7,6 +7,9 @@ from .engine import INTERVAL_MS
 from .market import MarketDataError
 
 
+CHECKPOINT_QUOTES = 10000
+
+
 def apply_control(engine, policy, control):
     """A user command takes effect at its own time, never at the gap start."""
     action, stamp = control['action'], control['time_ms']
@@ -27,26 +30,29 @@ def apply_control(engine, policy, control):
     return events
 
 
-def replay(engine, client, start_ms, end_ms, after_id, policy, controls, stop_event, recovered_at_ms, progress=None):
-    """Mutates only the caller's private engine. Failure must discard this copy.
+def replay(engine, client, start_ms, end_ms, after_id, policy, controls, stop_event, recovered_at_ms,
+           progress=None, checkpoint=None):
+    """Mutate a private engine and optionally publish fully verified prefixes.
 
     Market history is authoritative about order; OHLC never supplies fill prices.
-    K closes precede trades at the same millisecond. HTTP receipt time is retained
-    as provenance, while event time drives the simulated historical clock.
+    K closes precede trades at the same millisecond. Event time drives the
+    simulated historical clock.
     """
     policy = copy.deepcopy(policy)
     controls = sorted(copy.deepcopy(controls), key=lambda item: item['time_ms'])
     pending_controls = list(controls)
     applied = []
     events, candles = [], []
-    stopped, quote_count, stop_ms = False, 0, None
+    stopped, stop_ms = False, None
+    quote_count = bar_count = checkpoint_quote_count = 0
+    last_quote_ms = None
     step = INTERVAL_MS[engine.config['interval']]
     engine.execution_context = {'mode': 'historical_replay', 'replayed_at_ms': recovered_at_ms,
                                 'from_ms': start_ms, 'through_ms': end_ms}
 
     def check():
         if stop_event.is_set():
-            raise MarketDataError('历史补算已中止，原账户保持不变')
+            raise MarketDataError('历史补算已中止，保留上次已提交的账户状态')
 
     def commands(through):
         nonlocal stopped, stop_ms
@@ -71,8 +77,8 @@ def replay(engine, client, start_ms, end_ms, after_id, policy, controls, stop_ev
             if not completed or completed[0]['open_time_ms'] != cursor:
                 raise MarketDataError('历史K线不完整，账户补算尚未提交')
             for row in completed:
-                if row['open_time_ms'] != cursor:
-                    raise MarketDataError('历史K线存在缺口，账户补算尚未提交')
+                if row['open_time_ms'] != cursor or row['close_time_ms'] + 1 != cursor + step:
+                    raise MarketDataError('历史K线不连续，保留上次已提交的账户状态')
                 cursor = row['close_time_ms'] + 1
                 count += 1
                 if count > 100000:
@@ -83,7 +89,7 @@ def replay(engine, client, start_ms, end_ms, after_id, policy, controls, stop_ev
     next_bar = next(bar_iter, None)
 
     def close_bars(through):
-        nonlocal next_bar
+        nonlocal next_bar, bar_count
         while next_bar and next_bar['close_time_ms'] + 1 <= through and not stopped:
             check()
             stamp = next_bar['close_time_ms'] + 1
@@ -93,18 +99,32 @@ def replay(engine, client, start_ms, end_ms, after_id, policy, controls, stop_ev
             events.extend(engine.on_bar(next_bar, stamp,
                 allow_entries=not policy.get('manual_paused') and not policy.get('end_requested') and not policy.get('strategy_error')))
             candles.append(copy.deepcopy(engine.state['bars'][-1]))
+            bar_count += 1
             next_bar = next(bar_iter, None)
+
+    def result(through_ms):
+        return {'engine': engine, 'policy': policy, 'applied_controls': applied, 'events': events,
+                'candles': candles, 'stopped': stopped, 'quote_count': quote_count,
+                'bar_count': bar_count, 'through_ms': through_ms}
 
     for quote in client.iter_agg_trades(engine.config['symbol'], start_ms, end_ms,
                                        after_id=after_id, stop_event=stop_event):
         check()
         stamp = quote['timestamp_ms']
+        # A later validated quote proves the entire preceding millisecond was
+        # consumed. Keep a same-time candle close and all its fills together.
+        if (checkpoint and quote_count - checkpoint_quote_count >= CHECKPOINT_QUOTES
+                and stamp > last_quote_ms):
+            checkpoint(result(last_quote_ms))
+            events, candles, applied = [], [], []
+            checkpoint_quote_count = quote_count
         close_bars(stamp)
         commands(stamp)
         if stopped:
             break
         events.extend(engine.on_quote(float(quote['price']), stamp, quote['trade_id'], stamp))
         quote_count += 1
+        last_quote_ms = stamp
         if policy.get('end_requested') and not engine.state['position']:
             stopped = True
             stop_ms = stamp
@@ -115,6 +135,4 @@ def replay(engine, client, start_ms, end_ms, after_id, policy, controls, stop_ev
         close_bars(end_ms)
         commands(end_ms)
     engine.execution_context = None
-    return {'engine': engine, 'policy': policy, 'applied_controls': applied, 'events': events,
-            'candles': candles, 'stopped': stopped, 'quote_count': quote_count,
-            'through_ms': end_ms if not stopped else (stop_ms or engine.state['last_quote_timestamp_ms'] or start_ms)}
+    return result(end_ms if not stopped else (stop_ms or engine.state['last_quote_timestamp_ms'] or start_ms))

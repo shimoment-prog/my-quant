@@ -246,8 +246,8 @@ class LiveEnvironmentTests(unittest.TestCase):
             details = {} if restored else {"detail": "币安请求失败"}
             with service.lock, service.db:
                 service._journal(None, "connection", message, details, notify=True)
-            with patch.object(service.closed, "is_set", side_effect=(False, True)), \
-                 patch.object(service.closed, "wait"), patch("app.paper_trading.backend.live.send_message") as send:
+            with patch.object(service.draining, "wait", side_effect=lambda _: service.draining.set()), \
+                 patch("app.paper_trading.backend.live.send_message") as send:
                 service._deliver()
             send.assert_called_once()
             self.assertEqual(send.call_args.args[0], webhook)
@@ -265,9 +265,11 @@ class LiveEnvironmentTests(unittest.TestCase):
         demo_runtime = self.runtime / "startup-demo"
         demo_runtime.mkdir()
         with patch.dict(os.environ, environment_only):
-            self.assertTrue(self.service("demo", runtime=demo_runtime).enabled)
+            demo = self.service("demo", runtime=demo_runtime)
+            self.assertTrue(demo.enabled)
             self.assertFalse(self.service("production", runtime=demo_runtime, exchange=Mock()).enabled)
-        self.exchange_factory.assert_called_once_with("mock-key", "mock-secret", "demo")
+        self.exchange_factory.assert_called_once_with(
+            "mock-key", "mock-secret", "demo", stop_event=demo.closed, entry_stop_event=demo.draining)
         self.exchange_factory.reset_mock()
         for flag in ("0", "1"):
             production_runtime = self.runtime / f"startup-production-{flag}"
