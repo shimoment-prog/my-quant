@@ -1,2 +1,28 @@
 # Local Archify backtest reports and browser review artifacts.
 /.archify/
+
+# Strategy backtest output, including generated charts and trade ledgers.
+/strategy/*/**/results/
+/strategy/*/**/results-*/
+/strategy/*/**/output/
+
+# Downloaded strategy market data and the metadata written by downloaders.
+/strategy/*/**/data/cache/
+/strategy/*/**/data/raw/
+/strategy/*/**/data/candles.csv
+/strategy/*/**/data/candles.csv.metadata.json
+/strategy/*/**/data/candles-*.csv
+/strategy/*/**/data/candles-*.csv.metadata.json
+/strategy/*/**/data/mark-price-*.csv
+/strategy/*/**/data/funding.csv
+/strategy/*/**/data/coverage.json
+/strategy/*/**/data/manifest.json
+/strategy/*/**/data/market-filters.json
+/strategy/*/**/data/*.raw.json
+/strategy/*/**/data/*.rest.json
+
+# Local strategy runtime files.
+/strategy/*/**/__pycache__/
+/strategy/*/**/.pytest_cache/
+/strategy/*/**/*.py[cod]
+/strategy/*/**/.DS_Store

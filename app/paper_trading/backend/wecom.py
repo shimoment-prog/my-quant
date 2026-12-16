@@ -206,14 +206,22 @@ LIVE_ALERTS = {
     "wecom_test": ("✅", "企微机器人已连通", None),
 }
 
+CONNECTION_ALERTS = {
+    "warning": ("🟠", "交易连接异常", "程序正在重试，请关注恢复通知。"),
+    "critical": ("🔴", "交易连接异常", "请立即到币安核对成交、持仓和止盈止损委托。"),
+    "recovered": ("🟢", "交易连接已恢复并完成对账", None),
+}
+
 
 def live_event_message(environment, event_type, message, time_ms, task, details):
-    if event_type == "connection" and message.startswith("交易连接已恢复"):
+    severity = details.get("severity") if event_type == "connection" else None
+    connection_alert = CONNECTION_ALERTS.get(severity)
+    if event_type == "connection" and not connection_alert and message.startswith("交易连接已恢复"):
         event_type = "connection_recovered"
     elif event_type == "residual" and message.startswith("应急平仓委托异常"):
         event_type = "emergency_close"
-    icon, title, action = LIVE_ALERTS.get(event_type, ("🟠", "执行事件待核对", None))
-    is_notice = icon == "✅"
+    icon, title, action = connection_alert or LIVE_ALERTS.get(event_type, ("🟠", "执行事件待核对", None))
+    is_notice = icon in ("✅", "🟢")
     category = "通知" if is_notice else "告警"
     lines = [f"{icon} 实盘交易{category} · {title}", "", f"环境：{live_environment_name(environment)}"]
     symbol = task.get("symbol")
@@ -228,7 +236,15 @@ def live_event_message(environment, event_type, message, time_ms, task, details)
         quantity = _price(details["quantity"], grouped=True)
         asset = f" {symbol.removesuffix('USDT')}" if symbol else ""
         lines.append(f"剩余仓位：{quantity}{asset}")
-    if message and message != title and not message.startswith(title + "，请"):
+    if connection_alert:
+        seconds = details.get("elapsed_seconds")
+        if type(seconds) is int and seconds >= 0:
+            lines.append(f"异常持续时间：{seconds} 秒")
+        if details.get("risk_reason"):
+            label = "异常期间" if is_notice else "最近核对情况"
+            risk = " ".join(str(details["risk_reason"]).splitlines())[:120]
+            lines.append(f"{label}：{risk}")
+    elif message and message != title and not message.startswith(title + "，请"):
         summary = " ".join(message.splitlines())[:140]
         label = "原因" if event_type == "rejected" else "情况"
         lines.append(f"{label}：{summary}")

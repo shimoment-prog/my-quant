@@ -4,7 +4,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import re
+import socket
+import ssl
 import time
 from decimal import Decimal, InvalidOperation
 from http.client import HTTPException
@@ -18,6 +21,7 @@ from .market import (
 )
 
 
+LOGGER = logging.getLogger(__name__)
 _ORIGINS = {
     "demo": "https://demo-fapi.binance.com",
     "production": "https://fapi.binance.com",
@@ -54,10 +58,11 @@ _EXCHANGE_ERRORS = {
 class ExchangeError(RuntimeError):
     """A rejected or unconfirmed Binance request."""
 
-    def __init__(self, message, code=None, uncertain=False):
+    def __init__(self, message, code=None, uncertain=False, *, diagnostics=None):
         super().__init__(message)
         self.code = code
         self.uncertain = uncertain
+        self.diagnostics = diagnostics or {}
 
 
 class ExchangeRequestCancelled(ExchangeError):
@@ -153,6 +158,24 @@ def _exchange_error(method, status=None, payload=None):
     return ExchangeError(message + suffix, code=code, uncertain=uncertain)
 
 
+def _network_error_type(exc):
+    # urllib wraps socket errors in URLError. Its text can include a signed URL.
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(reason, ConnectionResetError):
+        return "connection_reset"
+    if isinstance(reason, ConnectionRefusedError):
+        return "connection_refused"
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(reason, ssl.SSLError):
+        return "tls"
+    if isinstance(reason, HTTPException):
+        return "protocol"
+    return "network"
+
+
 class BinanceExecution:
     def __init__(self, key, secret, environment="demo", *, timeout=6, opener=None, stop_event=None,
                  entry_stop_event=None):
@@ -174,7 +197,8 @@ class BinanceExecution:
             self._entry_stop_event = _EntryRequestStop(stop_event, entry_stop_event)
         self._open = (opener or build_opener(ProxyHandler({}), _NoRedirect())).open
 
-    def _request(self, method, endpoint, params, *, signed=True, response_type=dict, weight=1, entry=False):
+    def _request(self, method, endpoint, params, *, signed=True, response_type=dict, weight=1, entry=False,
+                 validate=None):
         headers = {"User-Agent": "my-quant-execution/1.0", "Accept": "application/json"}
         params = dict(params)
         stop_event = self._entry_stop_event if entry else self._stop_event
@@ -201,13 +225,34 @@ class BinanceExecution:
 
         if stop_event is not None and stop_event.is_set():
             raise ExchangeRequestCancelled()
+
+        def failure(error, error_type):
+            # Only public endpoint names and numeric codes may leave this layer.
+            # Never log the signed request, the response body or exception text.
+            path = endpoint.partition("?")[0]
+            details = {
+                "environment": self.environment, "method": method,
+                "endpoint": path if re.fullmatch(r"/fapi/v[0-9]+/[A-Za-z0-9/]+", path) else "unknown",
+                "error_type": error_type, "elapsed_ms": (time.monotonic_ns() - started_ns) // 1_000_000,
+            }
+            if status is not None:
+                details["http_status"] = int(status)
+            if error.code is not None:
+                details["binance_code"] = error.code
+            error.diagnostics = details
+            LOGGER.warning("%s Binance request failed %s", time.strftime("%Y-%m-%dT%H:%M:%S%z"), json.dumps(details))
+            return error
+
         # A request that has reached the opener can already have executed. A
         # stop event must not turn its timeout into a known pre-send cancellation.
+        status = None
+        started_ns = time.monotonic_ns()
         try:
             with self._open(request, timeout=self._timeout) as response:
                 status = response.status
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
         except HTTPError as exc:
+            status = exc.code
             if exc.code in (418, 429):
                 self._apply_rate_limit(exc.headers, exc.code)
             try:
@@ -215,21 +260,26 @@ class BinanceExecution:
                     error_payload = json.loads(exc.read(8192))
             except (OSError, HTTPException, ValueError):
                 error_payload = None
-            raise _exchange_error(method, exc.code, error_payload) from None
-        except (URLError, OSError, HTTPException, ValueError):
-            raise _exchange_error(method) from None
+            raise failure(_exchange_error(method, status, error_payload), "http") from None
+        except (URLError, OSError, HTTPException, ValueError) as exc:
+            raise failure(_exchange_error(method), _network_error_type(exc)) from None
+        if len(raw) > _MAX_RESPONSE_BYTES:
+            raise failure(_exchange_error(method), "response_too_large")
         try:
-            if len(raw) > _MAX_RESPONSE_BYTES:
-                raise ValueError("oversize response")
             data = json.loads(raw)
         except (ValueError, TypeError):
-            raise _exchange_error(method) from None
+            raise failure(_exchange_error(method), "invalid_json") from None
         if not 200 <= status < 300:
-            raise _exchange_error(method, status, data) from None
+            raise failure(_exchange_error(method, status, data), "http") from None
         if isinstance(data, dict) and type(data.get("code")) is int and data["code"] < 0:
-            raise _exchange_error(method, status, data) from None
+            raise failure(_exchange_error(method, status, data), "binance") from None
         if not isinstance(data, response_type):
-            raise _exchange_error(method) from None
+            raise failure(_exchange_error(method), "invalid_response") from None
+        if validate is not None:
+            try:
+                validate(data, params)
+            except ExchangeError as exc:
+                raise failure(exc, "invalid_response") from None
         return data
 
     @staticmethod
@@ -435,14 +485,16 @@ class BinanceExecution:
             rows = self._request("GET", "/fapi/v1/markPriceKlines", {
                 "symbol": symbol, "interval": "1m", "startTime": first,
                 "endTime": chunk_last + _ONE_MINUTE - 1, "limit": expected_count,
-            }, signed=False, response_type=list, weight=5)
-            if len(rows) != expected_count:
-                raise ExchangeError("币安标记价格 K 线存在缺口")
-            for row in rows:
-                self._validate_mark_row(row, first)
-                first += _ONE_MINUTE
+            }, signed=False, response_type=list, weight=5, validate=self._validate_mark_page)
             result.extend(rows)
+            first = chunk_last + _ONE_MINUTE
         return result
+
+    def _validate_mark_page(self, rows, params):
+        if len(rows) != params["limit"]:
+            raise ExchangeError("币安标记价格 K 线存在缺口")
+        for offset, row in enumerate(rows):
+            self._validate_mark_row(row, params["startTime"] + offset * _ONE_MINUTE)
 
     @staticmethod
     def _validate_mark_row(row, start):

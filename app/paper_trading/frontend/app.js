@@ -1059,10 +1059,40 @@
     liveSetMarkup(document.getElementById('live-trade-list'), `<h3>交易明细</h3>${content}`);
   }
 
+  const liveConnectionBadges = new Map([
+    ['log', statusBadge('draft', '仅本地记录')], ['warning', statusBadge('recovering', '一般告警')],
+    ['critical', statusBadge('error', '严重告警')], ['recovered', statusBadge('running', '已恢复')],
+  ]);
+  const liveRequestErrors = {
+    timeout: '请求超时', connection_reset: '连接被重置', dns: '域名解析失败', tls: 'TLS 连接失败',
+    connection_refused: '连接被拒绝', network: '网络异常', protocol: '通信协议异常',
+    http: 'HTTP 请求失败', binance: '币安接口报错', invalid_json: '响应无法解析',
+    response_too_large: '响应过大', invalid_response: '响应数据异常',
+  };
+
+  function liveConnectionSummary(data) {
+    const diag = data.diagnostics || {};
+    const reason = Object.hasOwn(liveRequestErrors, diag.error_type) ? liveRequestErrors[diag.error_type] : '';
+    const detail = String(data.detail ?? '');
+    return [
+      finite(data.elapsed_seconds) ? `异常持续 ${data.elapsed_seconds} 秒` : '',
+      data.risk_reason, reason, reason && detail === '币安请求失败' ? '' : detail,
+      diag.endpoint ? [diag.method, String(diag.endpoint).split(/[?#]/)[0]].filter(Boolean).join(' ') : '',
+      finite(diag.elapsed_ms) ? `耗时 ${diag.elapsed_ms} 毫秒` : '',
+      finite(diag.http_status) && !detail.includes(`HTTP ${diag.http_status}`) ? `HTTP ${diag.http_status}` : '',
+      finite(diag.binance_code) && !detail.includes(`代码 ${diag.binance_code}`) ? `币安代码 ${diag.binance_code}` : '',
+    ].filter(Boolean).join(' · ');
+  }
+
   function renderLiveEvents(events = []) {
-    const rows = [...events].sort((a, b) => Number(b.time_ms) - Number(a.time_ms)).map(event => `
-      <article class="log-item"><time>${fullDate(event.time_ms)}</time><span class="log-type">${esc(event.type)}</span>
-      <p>${esc(event.message)}</p></article>`).join('');
+    const rows = [...events].sort((a, b) => Number(b.time_ms) - Number(a.time_ms)).map(event => {
+      const connection = event.type === 'connection' ? event.data : null;
+      const badge = connection && liveConnectionBadges.get(connection.severity);
+      const summary = connection ? liveConnectionSummary(connection) : '';
+      return `<article class="log-item"><time>${fullDate(event.time_ms)}</time>
+        <span class="log-type">${badge || esc(event.type)}</span>
+        <p>${esc(event.message)}${summary ? `<br><span class="muted">${esc(summary)}</span>` : ''}</p></article>`;
+    }).join('');
     liveSetMarkup(document.getElementById('live-event-list'), `<h3>执行事件</h3>${rows ?
       `<div class="log-list gap-small">${rows}</div>` : '<p class="notice gap-small">暂无执行事件。</p>'}`);
   }
@@ -1200,7 +1230,7 @@
     leverage: ['杠杆 · 倍', 'min="1" max="5" step="1"', '1–5'],
     slippage_bps: ['最大允许滑点 · 基点', 'min="0" step="any"', '10 基点 = 0.10%'],
     max_loss: ['单笔计划亏损上限 · USDT', 'min="0.01" step="any"', ''],
-    signal_ttl_seconds: ['信号有效期 · 秒', 'min="1" max="3600" step="1"', '从关键 K 线确认起算'],
+    signal_ttl_seconds: ['信号有效期 · 秒', 'min="1" max="86400" step="1"', '从关键 K 线确认起算，最长 24 小时'],
     max_notional: ['账户总敞口上限 · USDT', 'min="0.01" step="any"', '所有实盘任务共用'],
     daily_loss: ['账户单日亏损上限 · USDT', 'min="0.01" step="any"', '达到上限后暂停新开仓'],
   };
@@ -1260,7 +1290,7 @@
     const preview = amount > 0 ? `预计名义仓位 ${number(amount)} USDT。` : '';
     const note = {
       deploy: '保存策略快照和实盘参数。创建后可在实盘面板核对账户和风控限额，再启动。',
-      edit: '保证金和杠杆从后续开仓开始应用。',
+      edit: '保证金、杠杆和信号有效期从下一条信号开始应用。',
       limits: '账户级限额适用于该子账户的所有实盘任务。',
     }[config.kind];
     document.getElementById('live-config-note').textContent = `${preview}${note}`;

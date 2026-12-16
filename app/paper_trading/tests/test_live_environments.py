@@ -124,6 +124,20 @@ class LiveEnvironmentTests(unittest.TestCase):
         self.assertEqual(deleted, {"deleted": True})
         self.request(path + "?environment=production", status=404)
 
+    def test_signal_lifetime_can_be_extended_on_create_and_edit(self):
+        self.set_handler()
+        for environment in ("demo", "production"):
+            with self.subTest(environment=environment):
+                query = f"?environment={environment}"
+                task = self.request("/tasks" + query, method="POST", status=201, body={
+                    "source_task_id": "paper-eth", **RISK, "signal_ttl_seconds": 7200,
+                })
+                self.assertEqual(task["config"]["signal_ttl_seconds"], 7200)
+                path = f"/tasks/{task['id']}{query}"
+                self.request(path, method="PATCH", body={"signal_ttl_seconds": 86_400})
+                self.request(path, method="PATCH", body={"signal_ttl_seconds": 86_401}, status=400)
+                self.assertEqual(self.request(path)["task"]["config"]["signal_ttl_seconds"], 86_400)
+
     def test_environment_query_validation_and_current_aggregate_connection(self):
         self.set_handler()
         for query in ("environment=", "environment=other", "environment=demo&environment=demo",

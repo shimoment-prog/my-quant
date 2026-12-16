@@ -4,6 +4,8 @@ import hashlib
 import hmac
 import io
 import json
+import socket
+import ssl
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
@@ -44,6 +46,59 @@ def rejection(status, code):
 
 
 class BinanceExecutionTests(unittest.TestCase):
+    def test_read_diagnostics_classify_transport_failures_without_logging_credentials(self):
+        for reason, kind in (
+            (ConnectionResetError, "connection_reset"), (TimeoutError, "timeout"),
+            (ConnectionRefusedError, "connection_refused"), (socket.gaierror, "dns"),
+            (ssl.SSLError, "tls"), (OSError, "network"),
+        ):
+            with self.subTest(kind=kind):
+                exchange = OfflineExchange(URLError(reason("https://example.org/?signature=SENSITIVE_SIGNATURE")))
+                client = BinanceExecution("SENSITIVE_KEY", "SENSITIVE_SECRET", "production", opener=exchange)
+                with patch("time.monotonic_ns", side_effect=[100_000_000, 228_900_000]), \
+                        self.assertLogs(BinanceExecution.__module__, "WARNING") as logs, \
+                        self.assertRaises(ExchangeError) as raised:
+                    client.query_order("ETHUSDT", "SENSITIVE_CLIENT_ID")
+                self.assertFalse(raised.exception.uncertain)
+                self.assertEqual(str(raised.exception), "币安请求失败")
+                self.assertEqual(raised.exception.diagnostics, {
+                    "environment": "production", "method": "GET", "endpoint": "/fapi/v1/order",
+                    "elapsed_ms": 128, "error_type": kind,
+                })
+                line, = logs.output
+                self.assertIn(json.dumps(raised.exception.diagnostics), line)
+                for forbidden in ("SENSITIVE", "ETHUSDT", "signature", "https://", "?"):
+                    self.assertNotIn(forbidden, line)
+
+    def test_write_diagnostics_preserve_http_status_and_unknown_outcome_without_retrying(self):
+        malformed = io.BytesIO(b"SENSITIVE_BODY")
+        malformed.status = 200
+        for result, kind, status, code, uncertain in (
+            (rejection(503, -1007), "http", 503, -1007, True),
+            (rejection(400, -2019), "http", 400, -2019, False),
+            (response({"code": -1006, "msg": "SENSITIVE_BODY"}), "binance", 200, -1006, True),
+            (malformed, "invalid_json", 200, None, True),
+            (response(["SENSITIVE_BODY"]), "invalid_response", 200, None, True),
+        ):
+            with self.subTest(kind=kind, code=code):
+                exchange = OfflineExchange(result)
+                client = BinanceExecution("SENSITIVE_KEY", "SENSITIVE_SECRET", opener=exchange)
+                with self.assertLogs(BinanceExecution.__module__, "WARNING") as logs, \
+                        self.assertRaises(ExchangeError) as raised:
+                    client.reduce_market("ETHUSDT", "SELL", "0.001", "SENSITIVE_CLIENT_ID")
+                self.assertEqual(len(exchange.requests), 1)
+                self.assertEqual(raised.exception.uncertain, uncertain)
+                details = raised.exception.diagnostics
+                self.assertEqual(details["environment"], "demo")
+                self.assertEqual(details["method"], "POST")
+                self.assertEqual(details["error_type"], kind)
+                self.assertEqual(details["http_status"], status)
+                self.assertEqual(details.get("binance_code"), code)
+                line, = logs.output
+                self.assertIn(json.dumps(details), line)
+                self.assertNotIn("SENSITIVE", line)
+                self.assertNotIn("ETHUSDT", line)
+
     def test_shutdown_cancels_a_post_waiting_for_request_weight(self):
         stop = Mock(spec=Event)
         stop.is_set.return_value = False
@@ -59,6 +114,7 @@ class BinanceExecutionTests(unittest.TestCase):
 
         stop.wait.assert_called_once_with(1.0)
         self.assertFalse(raised.exception.uncertain)
+        self.assertEqual(raised.exception.diagnostics, {})
         self.assertEqual(exchange.requests, [])
 
     def test_shutdown_after_weight_acquisition_cancels_before_opening_request(self):
@@ -256,8 +312,29 @@ class BinanceExecutionTests(unittest.TestCase):
         self.assertEqual(read_params(request)["limit"], "2")
         self.assertNotIn("signature", request.full_url)
         self.assertIsNone(request.get_header("X-mbx-apikey"))
-        with self.assertRaises(ExchangeError):
+        with self.assertLogs(BinanceExecution.__module__, "WARNING") as logs, \
+                self.assertRaisesRegex(ExchangeError, "标记价格 K 线存在缺口") as raised:
             client.mark_history("ETHUSDT", 500, 70_000)
+        details = raised.exception.diagnostics
+        self.assertEqual(details["endpoint"], "/fapi/v1/markPriceKlines")
+        self.assertEqual(details["error_type"], "invalid_response")
+        self.assertEqual(details["http_status"], 200)
+        self.assertEqual(len(logs.output), 1)
+
+    def test_mark_history_checks_full_day_across_page_boundary(self):
+        minute_ms = 60_000
+        bars = [[start, "100", "105", "99", "102", "0", start + minute_ms - 1]
+                for start in range(0, 1440 * minute_ms, minute_ms)]
+        end = 1440 * minute_ms
+        exchange = OfflineExchange(response({"serverTime": end}), response(bars[:1000]), response(bars[1000:]),
+                                   response({"serverTime": end}), response(bars[:1000]), response(bars[1001:]))
+        client = BinanceExecution("test-key", "test-secret", opener=exchange)
+        self.assertEqual(client.mark_history("ETHUSDT", 0, end), bars)
+        second_page = read_params(exchange.requests[2])
+        self.assertEqual(int(second_page["startTime"]), 1000 * minute_ms)
+        self.assertEqual(int(second_page["endTime"]), end - 1)
+        with self.assertRaisesRegex(ExchangeError, "标记价格 K 线存在缺口"):
+            client.mark_history("ETHUSDT", 0, end)
 
     def test_klines_ignore_open_bar(self):
         exchange = OfflineExchange(response({"serverTime": 60_001}), response([

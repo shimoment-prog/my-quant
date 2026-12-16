@@ -1,5 +1,6 @@
 """Exercise live order recovery using a local exchange double."""
 
+import json
 import os
 import tempfile
 import threading
@@ -117,6 +118,121 @@ class LiveExecutionTests(unittest.TestCase):
         return self.service.db.execute(
             "SELECT message, delivery FROM events WHERE task_id IS NULL AND type LIKE 'connection%' ORDER BY id"
         ).fetchall()
+
+    def connection_levels(self):
+        return [json.loads(row[0])["severity"] for row in self.service.db.execute(
+            "SELECT data FROM events WHERE type='connection' AND delivery='pending' ORDER BY id")]
+
+    def open_protected_trade(self):
+        def fill(*args):
+            self.position_amount = "0.25"
+            return {"status": "FILLED", "executedQty": "0.25", "avgPrice": "99.00",
+                    "orderId": 44, "updateTime": self.now}
+
+        self.market.ioc.side_effect = fill
+        self.tick()
+        self.market.account.return_value["positions"] = [{"symbol": SYMBOL, "notional": "25"}]
+        self.tick()
+        task = self.service.tasks[self.task_id]
+        self.assertTrue(task["trade"]["protection_pair_active"])
+        return task
+
+    def test_protected_connection_thresholds_and_recovery_across_restart(self):
+        self.open_protected_trade()
+        diagnostics = {"environment": "demo", "method": "GET", "endpoint": "/fapi/v3/account",
+                       "elapsed_ms": 556, "error_type": "connection_reset"}
+        self.market.account.side_effect = ExchangeError("币安请求失败", diagnostics=diagnostics)
+        start = self.now
+        for offset, levels in [
+            (0, []), (30_000, []), (60_000, []), (89_999, []), (90_000, ["warning"]), (119_999, ["warning"]),
+            (120_000, ["warning", "critical"]), (240_000, ["warning", "critical"]),
+        ]:
+            self.now = start + offset
+            self.tick()
+            self.assertEqual(self.connection_levels(), levels)
+        events = [event["data"] for event in self.service.detail(self.task_id)["events"]
+                  if event["type"] == "connection"]
+        self.assertEqual([event["elapsed_seconds"] for event in events], [120, 90, 0])
+        self.assertTrue(all(event["diagnostics"] == diagnostics for event in events))
+        self.assertTrue(all(event["started_ms"] == start for event in events))
+        self.close_service()
+        self.open_service()
+        self.tick()
+        self.market.account.side_effect = None
+        self.now += 1000
+        self.tick()
+        self.tick()
+        self.assertEqual(self.connection_levels(), ["warning", "critical", "recovered"])
+        self.market.ioc.assert_called_once()
+        self.assertEqual(self.market.protect.call_count, 2)
+
+    def test_brief_protected_outages_stay_local_and_reset_the_timer(self):
+        self.open_protected_trade()
+        for _ in range(2):
+            self.market.open_algos.side_effect = ExchangeError("币安请求失败")
+            self.tick()
+            self.now += 25_000
+            self.market.open_algos.side_effect = lambda symbol: list(self.algos.values())
+            self.tick()
+            self.now += 10_000
+        self.assertEqual(len(self.connection_events()), 4)
+        self.assertEqual(self.connection_levels(), [])
+
+    def test_missing_target_escalates_immediately_even_if_stop_still_exists(self):
+        task = self.open_protected_trade()
+        self.market.account.side_effect = ExchangeError("币安请求失败")
+        self.tick()
+        self.now += 90_000
+        self.tick()
+        self.assertEqual(self.connection_levels(), ["warning"])
+        self.algos.pop(task["trade"]["target_id"])
+        self.market.query_algo.side_effect = ExchangeError("无法核对止盈")
+        self.now += 1000
+        self.tick()
+        self.assertTrue(task["position"]["protected"])
+        self.assertFalse(task["trade"]["protection_pair_active"])
+        self.assertEqual(self.connection_levels(), ["warning", "critical"])
+        self.now += 120_000
+        self.tick()
+        self.assertEqual(self.connection_levels(), ["warning", "critical"])
+
+    def test_pending_close_and_unowned_exposure_override_protected_delay(self):
+        task = self.open_protected_trade()
+        trade = task["trade"]
+        self.market.position.side_effect = ExchangeError("币安请求失败")
+        trade["manual_close"] = {"id": "awaiting"}
+        self.tick()
+        self.assertEqual(self.connection_levels(), ["critical"])
+        del trade["manual_close"]
+        trade["emergency_id"] = "emergency"
+        self.assertEqual(self.service._connection_alert_delay([task])[0], 0)
+        del trade["emergency_id"]
+        self.service.account_positions[(SYMBOL, "SHORT")] = Decimal(123)
+        self.assertEqual(self.service._connection_alert_delay([task])[0], 0)
+        self.service.account_positions.clear()
+        self.service.last_open_order_margin = Decimal(1)
+        self.assertEqual(self.service._connection_alert_delay([task])[0], 0)
+
+    def test_recovery_replaces_failed_notification_retry_for_same_outage_only(self):
+        self.service.tasks[self.task_id]["signal"] = None
+        self.tick()
+        self.service.wecom_webhook = "test"
+        self.market.account.side_effect = ExchangeError("币安请求失败")
+        self.tick()
+        self.now += 90_000
+        self.tick()
+        self.now += 30_000
+        self.tick()
+        self.assertEqual(self.connection_levels(), ["warning", "critical"])
+        self.market.account.side_effect = None
+        self.tick()
+        with patch("app.paper_trading.backend.live.send_message",
+                   side_effect=[WeComError("fixture"), WeComError("fixture"), None]) as send, patch.object(
+                self.service.draining, "wait", side_effect=lambda _: self.service.draining.set()):
+            self.service._deliver()
+        self.assertEqual([call.args[1][0] for call in send.call_args_list], ["🟠", "🔴", "🟢"])
+        self.assertEqual([row["delivery"] for row in self.connection_events()],
+                         [None, "superseded", "superseded", "sent"])
 
     def test_signed_account_read_updates_api_badge_and_short_flat_outage_stays_local(self):
         task = self.service.tasks[self.task_id]

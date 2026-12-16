@@ -27,7 +27,8 @@ from .wecom import live_event_message, live_trade_message, send_message, validat
 BEIJING = timezone(timedelta(hours=8))
 HOUR_MS = 3_600_000
 PROTECTION_TIMEOUT_MS = 8_000
-FLAT_CONNECTION_ALERT_MS = 90_000
+CONNECTION_WARNING_MS = 90_000
+CRITICAL_CONNECTION_ALERT_MS = 120_000
 POSITION_MODE_REFRESH_MS = 30_000
 HEDGE_SIDES = {"LONG", "SHORT"}
 INACTIVE_TASKS = {"draft", "stopped", "archived"}
@@ -38,7 +39,7 @@ RISK_FIELDS = {
     "leverage": (1, 5),
     "slippage_bps": (0, 500),
     "max_loss": (0.01, 1_000_000),
-    "signal_ttl_seconds": (1, 3600),
+    "signal_ttl_seconds": (1, 86_400),
 }
 MARGIN_MODES = {"ISOLATED": "逐仓", "CROSSED": "全仓"}
 DEFAULT_MARGIN_MODE = "ISOLATED"
@@ -145,9 +146,9 @@ class LiveService:
         self.connected = None
         self.last_reconciled_ms = None
         self._account_view = (None, None, None, "")
-        self.last_account_exposed = None
+        self.last_open_order_margin = None
         self.connection_failed_since_ms = None
-        self.connection_alerted = False
+        self.connection_alert_level = None
         self.hedge_mode = None
         self.position_mode_checked_ms = None
         self.account_positions = {}
@@ -186,6 +187,14 @@ class LiveService:
             CREATE INDEX IF NOT EXISTS events_task ON events (task_id, id);
         """)
         self.tasks = {row["id"]: json.loads(row["body"]) for row in self.db.execute("SELECT * FROM jobs")}
+        # An interrupted outage still needs its escalation or recovery after restart.
+        latest = self.db.execute("SELECT data FROM events WHERE type='connection' ORDER BY id DESC LIMIT 1").fetchone()
+        if latest:
+            incident = json.loads(latest["data"])
+            level = incident.get("severity")
+            if level in ("log", "warning", "critical") and type(incident.get("started_ms")) is int:
+                self.connection_failed_since_ms = incident["started_ms"]
+                self.connection_alert_level = None if level == "log" else level
         self._startup_reconciliation = any(
             task.get("control", task.get("status", "draft")) not in INACTIVE_TASKS for task in self.tasks.values())
         self.settings = {row["key"]: json.loads(row["body"]) for row in self.db.execute("SELECT * FROM settings")}
@@ -717,15 +726,14 @@ class LiveService:
                 self.reconciling.clear()
 
     def _connection_supervised(self, jobs):
-        account_error = None
+        failure = None
         try:
             account = self._account_snapshot()
         except ExchangeRequestCancelled:
             return
         except (ExchangeError, ValueError, KeyError, DecimalException) as exc:
-            account_error = str(exc)
+            failure = exc
             account = None
-        task_errors = []
         for task in jobs:
             if self.draining.is_set():
                 return
@@ -734,47 +742,78 @@ class LiveService:
             except ExchangeRequestCancelled:
                 return
             except (ExchangeError, ValueError, KeyError, DecimalException) as exc:
-                task_errors.append(str(exc))
+                failure = failure or exc
                 if task["control"] == "running":
                     self._state(task, "recovering", "对账或行情中断，暂停开仓")
                 elif task["control"] in FINISHING_TASKS:
                     self._state(task, task["control"], "等待交易连接恢复并完成仓位核对")
             except Exception:
-                task_errors.append("程序处理异常")
+                failure = failure or ExchangeError("程序处理异常")
                 LOGGER.exception("execution task failed")
                 if task["control"] == "running":
                     self._state(task, "recovering", "程序处理异常，暂停开仓")
         if not self.draining.is_set():
-            self._record_connection(account_error or next(iter(task_errors), ""), jobs, account)
+            message = (str(failure) or "对账未完成") if failure is not None else ""
+            self._record_connection(message, jobs, account, getattr(failure, "diagnostics", None))
 
-    def _record_connection(self, message, jobs, account):
+    def _connection_alert_delay(self, jobs):
+        """Only defer alerts when all known exposure is accounted for and protected."""
+        protected = set()
+        for task in jobs:
+            trade = task.get("trade") or {}
+            close = trade.get("manual_close")
+            if task.get("order") or trade.get("emergency_id") or (close and not close.get("final")):
+                return 0, "开仓或平仓结果待确认"
+            position = task.get("position")
+            if not trade and not position:
+                continue
+            if (task["control"] in {"closing", "blocked", "takeover"} or task.get("recheck_takeover")
+                    or not trade.get("stop_id_confirmed") or not trade.get("target_id_confirmed")
+                    or not trade.get("protection_pair_active")):
+                return 0, "持仓或止盈止损状态待核对"
+            protected.add((task["symbol"], trade.get("position_side", "BOTH")))
+        if self.last_open_order_margin is None:
+            return 0, "账户仓位和委托尚未核对"
+        if self.last_open_order_margin:
+            return 0, "账户存在占用保证金的挂单"
+        if any(value and key not in protected for key, value in self.account_positions.items()):
+            return 0, "账户存在未核对保护单的仓位"
+        reason = "持仓的止盈止损已确认" if protected else "账户空仓且无待处理委托"
+        return CONNECTION_WARNING_MS, reason
+
+    def _record_connection(self, message, jobs, account, diagnostics=None):
         connected = not message
+        now = self.clock()
+        started = self.connection_failed_since_ms
+        elapsed = max(0, now - started) if started is not None else 0
+        data = {"started_ms": started if started is not None else now, "elapsed_seconds": elapsed // 1000}
         if connected:
-            if self.connected is False:
+            if started is not None:
                 with self.db:
                     self._journal(None, "connection", "交易连接已恢复并完成本轮对账",
-                                  notify=self.connection_alerted)
+                                  {**data, "severity": "recovered"}, self.connection_alert_level is not None)
             self.connection_failed_since_ms = None
-            self.connection_alerted = False
-            self.last_reconciled_ms = self.clock()
+            self.connection_alert_level = None
+            self.last_reconciled_ms = now
             self._startup_reconciliation = False
         else:
-            now = self.clock()
-            first_failure = self.connection_failed_since_ms is None
-            if first_failure:
-                self.connection_failed_since_ms = now
-            exposure = self.last_account_exposed is not False or any(
-                task.get("order") or task.get("trade") or task.get("position") for task in jobs
-            )
-            notify = not self.connection_alerted and (
-                exposure or now - self.connection_failed_since_ms >= FLAT_CONNECTION_ALERT_MS
-            )
-            if first_failure or notify:
+            delay, reason = self._connection_alert_delay(jobs)
+            level = None
+            if not delay or elapsed >= CRITICAL_CONNECTION_ALERT_MS:
+                level = "critical"
+            elif elapsed >= delay:
+                level = "warning"
+            # Never downgrade or repeat a notification within one outage.
+            notify = level is not None and self.connection_alert_level not in (level, "critical")
+            if started is None or notify:
+                data.update(detail=message, severity=level or "log", risk_reason=reason)
+                if diagnostics:
+                    data["diagnostics"] = diagnostics
                 with self.db:
-                    self._journal(None, "connection", "交易连接异常，检查币安仓位与保护单",
-                                  {"detail": message}, notify)
+                    self._journal(None, "connection", "交易连接异常，正在重试", data, notify)
+                self.connection_failed_since_ms = data["started_ms"]
             if notify:
-                self.connection_alerted = True
+                self.connection_alert_level = level
         self.connected = connected
         self.connection_message = message
         previous_account = self._account_view[1]
@@ -791,7 +830,7 @@ class LiveService:
             for item in account["positions"]
         }
         notional = sum(self.account_positions.values(), Decimal(0))
-        self.last_account_exposed = bool(notional or decimal(account.get("totalOpenOrderInitialMargin", 0)))
+        self.last_open_order_margin = decimal(account.get("totalOpenOrderInitialMargin", 0))
         day = datetime.fromtimestamp(self.clock() / 1000, BEIJING).replace(hour=0, minute=0, second=0, microsecond=0)
         income = self.exchange.income(int(day.timestamp() * 1000))
         relevant = [item for item in income if item["incomeType"] in {"REALIZED_PNL", "COMMISSION", "FUNDING_FEE"}]
@@ -1287,6 +1326,9 @@ class LiveService:
     def _ensure_protection(self, task, trade, algos):
         if task["control"] == "takeover":
             return
+        # Historical confirmation IDs also prevent duplicate submissions. Keep
+        # current alert eligibility separate when either order stops matching.
+        trade["protection_pair_active"] = False
         symbol = task["symbol"]
         close_side = "SELL" if trade["side"] == "long" else "BUY"
         active = {row["clientAlgoId"]: row for row in algos}
@@ -1331,6 +1373,7 @@ class LiveService:
                     self._emergency_exit(task)
                 return
         # Persist the initial confirmation of both orders with its notification.
+        trade["protection_pair_active"] = True
         message = "止盈止损保护单已确认"
         details = opening_notice_details(trade) if not already_confirmed else None
         if task["control"] not in FINISHING_TASKS:
@@ -1531,15 +1574,26 @@ class LiveService:
     def _position_view(self, task, position, algos):
         amount = decimal(position["positionAmt"])
         trade = task.get("trade") or {}
+
+        def active(identifier, kind, price):
+            try:
+                return any(row.get("clientAlgoId") == trade[identifier] and
+                           row.get("algoStatus") in {"NEW", "ACCEPTED"} and
+                           self._matching_protection(row, trade, kind, trade[price]) for row in algos)
+            except (KeyError, ValueError, TypeError, DecimalException):
+                # Incomplete protection evidence must not interrupt an outstanding close.
+                return False
+
+        stop_active = bool(amount and trade and active("stop_id", "STOP_MARKET", "stop"))
+        if trade:
+            trade["protection_pair_active"] = stop_active and active("target_id", "TAKE_PROFIT_MARKET", "target")
         task["position"] = {
             "quantity": float(abs(amount)), "side": "long" if amount > 0 else "short",
             "entry_price": float(decimal(position["entryPrice"])), "mark_price": float(decimal(position["markPrice"])),
             "stop": trade.get("stop"), "target": trade.get("target"),
             "liquidation_price": float(decimal(position["liquidationPrice"])),
             "unrealized_pnl": float(decimal(position["unRealizedProfit"])),
-            "protected": any(row["clientAlgoId"] == trade.get("stop_id") and
-                             row.get("algoStatus") in {"NEW", "ACCEPTED"} and
-                             self._matching_protection(row, trade, "STOP_MARKET", trade["stop"]) for row in algos),
+            "protected": stop_active,
         } if amount else None
         self._save(task)
 
@@ -1592,6 +1646,13 @@ class LiveService:
             else:
                 with self.lock, self.db:
                     self.db.execute("UPDATE events SET delivery='sent' WHERE id=?", (row["id"],))
+                    if row["type"] == "connection" and details.get("started_ms") is not None:
+                        # Never retry an older warning after delivering its escalation or recovery.
+                        self.db.execute(
+                            "UPDATE events SET delivery='superseded' WHERE type='connection' "
+                            "AND delivery='pending' AND id<? AND json_extract(data,'$.started_ms')=?",
+                            (row["id"], details["started_ms"]),
+                        )
                     if row["type"] == "protection_confirmed" and details.get("trade_id"):
                         # Do not retry an outdated pending notice after delivering the confirmed status.
                         self.db.execute(
