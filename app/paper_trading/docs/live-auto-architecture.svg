@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="760" viewBox="0 0 960 760" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">自动选择模式架构</title>
+  <desc id="desc">行情和账户事件通过各自的 WebSocket 进入工作台，REST 提供核验数据。策略和账户风控通过后，先持久化订单号并预留额度。每笔开仓只选一条通道，发送前下单 WebSocket 健康时优先使用，否则使用 REST。成交后用 REST 核对仓位并设置保护单，结果不明时查原单。</desc>
+  <style>
+    text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 18px; fill: #374d63; }
+    .head { font-size: 22px; font-weight: 650; fill: #142d46; }
+    .label { font-size: 20px; font-weight: 600; fill: #193651; }
+    .small { font-size: 17px; fill: #476078; }
+    .number { font-size: 18px; font-weight: 600; fill: #fff; text-anchor: middle; }
+    .blue { fill: #1e55ad; }
+    .teal { fill: #006c62; }
+    .amber { fill: #925308; }
+    .red { fill: #a3323b; }
+  </style>
+  <rect x="1" y="1" width="958" height="758" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
+  <defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#627e97"/></marker></defs>
+  <text x="26" y="44" class="head">自动选择模式架构</text>
+  <rect x="614" y="16" width="320" height="40" rx="20" fill="#e4f6f1"/>
+  <text x="774" y="43" text-anchor="middle" class="teal">优先使用健康的下单 WebSocket</text>
+  <rect x="26" y="74" width="288" height="84" rx="12" fill="#f0f4f8"/>
+  <text x="170" y="107" text-anchor="middle" class="label">行情 WebSocket</text>
+  <text x="170" y="137" text-anchor="middle" class="small">收盘 K 线、20 档盘口、标记价</text>
+  <path d="M170 158V186" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="336" y="74" width="288" height="84" rx="12" fill="#f0f4f8"/>
+  <text x="480" y="107" text-anchor="middle" class="label">账户 WebSocket</text>
+  <text x="480" y="137" text-anchor="middle" class="small">成交、资金和配置变化触发复查</text>
+  <path d="M480 158V186" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="646" y="74" width="288" height="84" rx="12" fill="#f0f4f8"/>
+  <text x="790" y="107" text-anchor="middle" class="label">REST 读取</text>
+  <text x="790" y="137" text-anchor="middle" class="small">补行情，核对账户、持仓和委托</text>
+  <path d="M790 158V186" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="26" y="189" width="908" height="95" rx="12" fill="#183752"/>
+  <text x="170" y="225" text-anchor="middle" class="label" style="fill:white">确认策略信号</text>
+  <text x="170" y="257" text-anchor="middle" class="small" style="fill:#daecfd">核验触价、盘口与有效期</text>
+  <text x="480" y="225" text-anchor="middle" class="label" style="fill:white">并行核对风险</text>
+  <text x="480" y="257" text-anchor="middle" class="small" style="fill:#daecfd">持仓模式、合约设置与账户额度</text>
+  <text x="790" y="225" text-anchor="middle" class="label" style="fill:white">SQLite 持久化</text>
+  <text x="790" y="257" text-anchor="middle" class="small" style="fill:#daecfd">保存客户订单号并预留额度</text>
+  <path d="M309 236h28m-8 -7l8 7 -8 7" fill="none" stroke="#95bbd8" stroke-width="2.4"/>
+  <path d="M623 236h28m-8 -7l8 7 -8 7" fill="none" stroke="#95bbd8" stroke-width="2.4"/>
+  <path d="M480 284V312" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="224" y="315" width="512" height="51" rx="12" fill="#ccece5"/>
+  <text x="480" y="348" text-anchor="middle" class="label teal">发单前检查独立下单 WebSocket 的状态</text>
+  <path d="M480 366V383H248V401" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <path d="M480 383H712V401" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="26" y="404" width="444" height="92" rx="12" fill="#e4f6f1"/>
+  <text x="248" y="437" text-anchor="middle" class="label teal">已就绪 · WebSocket 开仓</text>
+  <text x="248" y="472" text-anchor="middle" class="normal">签名发送 order.place</text>
+  <rect x="490" y="404" width="444" height="92" rx="12" fill="#eaf2ff"/>
+  <text x="712" y="437" text-anchor="middle" class="label blue">尚未就绪、断线或过慢 · REST 开仓</text>
+  <text x="712" y="472" text-anchor="middle" class="normal">POST /fapi/v1/order</text>
+  <path d="M248 496V514H712V496" fill="none" stroke="#627e97" stroke-width="2.5"/>
+  <path d="M480 514V534" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="26" y="537" width="908" height="52" rx="12" fill="#f0f4f8"/>
+  <text x="480" y="571" text-anchor="middle" class="label">每次只提交一笔 IOC 限价单，按订单回报处理</text>
+  <path d="M170 589V614" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="26" y="617" width="288" height="82" rx="12" fill="#e4f6f1"/>
+  <text x="170" y="650" text-anchor="middle" class="label teal">实际成交</text>
+  <text x="170" y="680" text-anchor="middle" class="small">核对仓位，先设止损再设止盈</text>
+  <path d="M480 589V614" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="336" y="617" width="288" height="82" rx="12" fill="#eaf2ff"/>
+  <text x="480" y="650" text-anchor="middle" class="label blue">确认零成交</text>
+  <text x="480" y="680" text-anchor="middle" class="small">释放预留，信号有效可再评估</text>
+  <path d="M790 589V614" fill="none" stroke="#627e97" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="646" y="617" width="288" height="82" rx="12" fill="#fff4e1"/>
+  <text x="790" y="650" text-anchor="middle" class="label amber">结果不明</text>
+  <text x="790" y="680" text-anchor="middle" class="small">保留额度，查原单，禁止重发</text>
+  <text x="480" y="737" text-anchor="middle" class="small">查单、保护单、撤单、主动平仓与账户对账均使用 REST。</text>
+</svg>

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from app.paper_trading.backend.binance_execution import ExchangeError
 from app.paper_trading.backend.engine import KELTNER_STRATEGY_ID
 from app.paper_trading.backend.live import LiveService
-from app.paper_trading.tests.test_live import CONFIG, CONTRACT, SYMBOL
+from app.paper_trading.tests.test_live import CONFIG, CONTRACT, SYMBOL, mark_history
 
 
 class LiveHedgeTests(unittest.TestCase):
@@ -45,7 +45,7 @@ class LiveHedgeTests(unittest.TestCase):
             "marginType": "ISOLATED", "isAutoAddMargin": False, "leverage": "5", "maxNotionalValue": "5000",
         }
         self.market.brackets.return_value = {"brackets": [{"notionalCap": "5000", "maintMarginRatio": "0.005"}]}
-        self.market.mark_history.return_value = [[0, "100", "100", "100"]]
+        self.market.mark_history.side_effect = mark_history
         self.market.mark.side_effect = lambda symbol: {"time": self.now, "markPrice": "100"}
         self.market.book.side_effect = lambda symbol: {
             "T": self.now, "asks": [["100.01", "10"]], "bids": [["99.99", "10"]],

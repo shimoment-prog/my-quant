@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">任务仓位与委托的 REST 核对间隔</title>
+  <desc id="desc">账户推送在线和断开时，空仓的常规核对间隔分别为 60 和 30 秒，已确认止盈止损的常规持仓为 10 和 5 秒，紧急复查都约 1 秒。</desc>
+  <style>
+    text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 18px; fill: #374d63; }
+    .head { font-size: 22px; font-weight: 650; fill: #142d46; }
+    .label { font-size: 20px; font-weight: 600; fill: #193651; }
+    .small { font-size: 17px; fill: #476078; }
+    .number { font-size: 18px; font-weight: 600; fill: #fff; text-anchor: middle; }
+    .blue { fill: #1e55ad; }
+    .teal { fill: #006c62; }
+    .amber { fill: #925308; }
+    .red { fill: #a3323b; }
+  </style>
+  <rect x="1" y="1" width="958" height="438" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
+  <text class="head" x="28" y="40">每个任务多久核对一次仓位和委托？</text>
+  <text x="28" y="72" class="small">开仓前独立核对风险。下图只展示定期巡检，条形越短，核对越频繁。</text>
+  <rect x="576" y="25" width="16" height="16" rx="3" fill="#2b61b6"/>
+  <text x="602" y="40">账户推送在线</text>
+  <rect x="762" y="25" width="16" height="16" rx="3" fill="#007c70"/>
+  <text x="788" y="40">账户推送断开</text>
+  <g>
+    <path d="M260 96V389" stroke="#99aabe"/>
+    <text x="260" y="416" class="small" text-anchor="middle">0</text>
+    <path d="M360 96V389" stroke="#e1e8ef"/>
+    <text x="360" y="416" class="small" text-anchor="middle">10</text>
+    <path d="M460 96V389" stroke="#e1e8ef"/>
+    <text x="460" y="416" class="small" text-anchor="middle">20</text>
+    <path d="M560 96V389" stroke="#e1e8ef"/>
+    <text x="560" y="416" class="small" text-anchor="middle">30</text>
+    <path d="M660 96V389" stroke="#e1e8ef"/>
+    <text x="660" y="416" class="small" text-anchor="middle">40</text>
+    <path d="M760 96V389" stroke="#e1e8ef"/>
+    <text x="760" y="416" class="small" text-anchor="middle">50</text>
+    <path d="M860 96V389" stroke="#e1e8ef"/>
+    <text x="860" y="416" class="small" text-anchor="middle">60</text>
+    <text x="899" y="416" class="small">秒</text>
+  </g>
+  <path d="M27 190H932M27 295H932" stroke="#e1e8ef"/>
+  <g transform="translate(0 108)">
+    <text x="28" y="25" class="label">空仓</text>
+    <text x="28" y="53" class="small">普通巡检在后台执行</text>
+    <rect x="260" width="600" height="22" y="0" rx="3" fill="#2b61b6"/>
+    <text x="872" y="18" class="label blue">60 秒</text>
+    <rect x="260" width="300" height="22" y="34" rx="3" fill="#007c70"/>
+    <text x="572" y="52" class="label teal">30 秒</text>
+  </g>
+  <g transform="translate(0 213)">
+    <text x="28" y="25" class="label">持仓</text>
+    <text x="28" y="53" class="small">止盈和止损都已确认</text>
+    <rect x="260" width="100" height="22" y="0" rx="3" fill="#2b61b6"/>
+    <text x="372" y="18" class="label blue">10 秒</text>
+    <rect x="260" width="50" height="22" y="34" rx="3" fill="#007c70"/>
+    <text x="322" y="52" class="label teal">5 秒</text>
+  </g>
+  <g transform="translate(0 318)">
+    <text x="28" y="25" class="label">紧急复查</text>
+    <text x="28" y="53" class="small">委托或保护单待确认</text>
+    <rect x="260" width="10" height="22" y="0" rx="3" fill="#2b61b6"/>
+    <text x="282" y="18" class="label blue">1 秒</text>
+    <rect x="260" width="10" height="22" y="34" rx="3" fill="#007c70"/>
+    <text x="282" y="52" class="label teal">1 秒</text>
+  </g>
+</svg>

@@ -13,9 +13,10 @@
   <div class="app-shell">
     <header class="app-header">
       <div class="brand"><span class="brand-mark" aria-hidden="true">P</span><span>交易工作台</span></div>
-      <nav class="mode-switch" aria-label="交易工作区">
+      <nav class="mode-switch" aria-label="交易环境">
         <button id="paper-nav" class="button" type="button" data-action="paper-open" aria-pressed="true">模拟交易</button>
-        <button id="live-nav" class="button" type="button" data-action="live-open" aria-pressed="false">实盘交易</button>
+        <button class="button" type="button" data-action="live-environment" data-environment="demo" aria-pressed="false">实盘测试账户</button>
+        <button class="button" type="button" data-action="live-environment" data-environment="production" aria-pressed="false">币安正式子账户</button>
       </nav>
       <div class="header-actions"><span id="server-state" class="connection-label">正在连接后台…</span><button class="button" type="button" data-action="wecom-settings">企微机器人</button><button class="button icon-button" type="button" data-action="theme" aria-label="切换明暗主题" title="切换明暗主题">◐</button><button class="button" type="button" data-action="refresh">刷新</button></div>
     </header>
@@ -56,21 +57,9 @@
     </form>
   </dialog>
   <dialog id="wecom-dialog" class="rename-task-dialog" aria-labelledby="wecom-heading">
-    <form id="wecom-form" autocomplete="off">
-      <h2 id="wecom-heading">企微机器人</h2>
-      <p id="wecom-config-status" class="form-note" role="status"></p>
-      <label class="field gap-small">
-        <span>群机器人 Webhook 地址</span>
-        <input id="wecom-webhook" type="password" placeholder="粘贴机器人 Webhook 地址" required autocomplete="off" spellcheck="false">
-      </label>
-      <p id="wecom-error" class="form-error" role="alert" hidden></p>
-      <p id="wecom-info" class="form-note" role="status" hidden></p>
-      <div class="actions gap">
-        <button id="wecom-close" class="button" type="button">关闭</button>
-        <button id="wecom-test" class="button" type="button">发送测试消息</button>
-        <button id="wecom-save" class="button button-primary" type="submit">保存地址</button>
-      </div>
-    </form>
+    <h2 id="wecom-heading">企微机器人</h2>
+    <div id="wecom-forms"></div>
+    <div class="actions gap"><button id="wecom-close" class="button" type="button">关闭</button></div>
   </dialog>
   <dialog id="live-config-dialog" class="rename-task-dialog live-dialog" aria-labelledby="live-config-heading">
     <form id="live-config-form">

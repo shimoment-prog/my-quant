@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from app.paper_trading.backend.engine import KELTNER_STRATEGY_ID
 from app.paper_trading.backend.live import LiveService
-from app.paper_trading.tests.test_live import CONFIG, CONTRACT, SYMBOL
+from app.paper_trading.tests.test_live import CONFIG, CONTRACT, SYMBOL, mark_history
 
 
 class LiveCrossTests(unittest.TestCase):
@@ -37,7 +37,7 @@ class LiveCrossTests(unittest.TestCase):
             "marginType": "CROSSED", "isAutoAddMargin": True, "leverage": "5", "maxNotionalValue": "5000",
         }
         self.market.brackets.return_value = {"brackets": [{"notionalCap": "5000", "maintMarginRatio": "0.005"}]}
-        self.market.mark_history.return_value = [[0, "100", "100", "100"]]
+        self.market.mark_history.side_effect = mark_history
         self.market.mark.return_value = {"time": self.now, "markPrice": "100"}
         self.market.book.return_value = {"T": self.now, "asks": [["99.00", "10"]], "bids": [["98.99", "10"]]}
         self.market.ioc.return_value = {"status": "EXPIRED", "executedQty": "0", "positionSide": "LONG"}

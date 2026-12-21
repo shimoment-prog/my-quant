@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="659" viewBox="0 0 960 659" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">两种开仓通道与在途委托核对</title>
+  <desc id="desc">每次开仓预留额度后只选一条通道。自动模式在发送前选择 WebSocket 或 REST，回报不明时只查原单。</desc>
+  <style>
+    text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 18px; fill: #374d63; }
+    .head { font-size: 22px; font-weight: 650; fill: #142d46; }
+    .label { font-size: 20px; font-weight: 600; fill: #193651; }
+    .small { font-size: 17px; fill: #476078; }
+    .number { font-size: 18px; font-weight: 600; fill: #fff; text-anchor: middle; }
+    .blue { fill: #1e55ad; }
+    .teal { fill: #006c62; }
+    .amber { fill: #925308; }
+    .red { fill: #a3323b; }
+  </style>
+  <rect x="1" y="1" width="958" height="657" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
+  <defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L10 5 L0 10Z" fill="#657e95"/></marker></defs>
+  <text x="27" y="41" class="head">每笔开仓如何选择通道？</text>
+  <text x="933" y="40" class="small" text-anchor="end">测试账户与正式子账户各自保存模式</text>
+  <rect x="27" y="68" width="906" height="85" rx="12" fill="#eff4ff"/>
+  <text x="480" y="101" text-anchor="middle" class="label blue">共用风控与资金预留</text>
+  <text x="480" y="132" text-anchor="middle">核对行情、余额、持仓和委托，保存客户订单号。每次只发一笔 IOC 限价单。</text>
+  <path d="M480 153 V174 H243 V197" fill="none" stroke="#657e95" stroke-width="2.5" marker-end="url(#tip)"/>
+  <path d="M480 174 H717 V197" fill="none" stroke="#657e95" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="27" y="200" width="432" height="87" rx="12" fill="#eff4ff"/>
+  <text x="243" y="233" text-anchor="middle" class="label blue">REST 模式 · 默认</text>
+  <text x="243" y="264" text-anchor="middle">复用 HTTPS 连接，直接发送</text>
+  <rect x="501" y="200" width="432" height="87" rx="12" fill="#eaf7f3"/>
+  <text x="717" y="233" text-anchor="middle" class="label teal">自动模式 · 发送前判断</text>
+  <text x="717" y="264" text-anchor="middle">WS 心跳健康用 WS，否则用 REST</text>
+  <path d="M243 287 V308 H480 V329" fill="none" stroke="#657e95" stroke-width="2.5" marker-end="url(#tip)"/>
+  <path d="M717 287 V308 H480" fill="none" stroke="#657e95" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="232" y="331" width="496" height="52" rx="11" fill="#183752"/>
+  <text x="480" y="365" class="label" style="fill:white" text-anchor="middle">已尝试发送，按订单回报处理</text>
+  <path d="M480 383 V407 H171 V431" fill="none" stroke="#657e95" stroke-width="2.5" marker-end="url(#tip)"/>
+  <path d="M480 407 V431" fill="none" stroke="#657e95" stroke-width="2.5" marker-end="url(#tip)"/>
+  <path d="M480 407 H789 V431" fill="none" stroke="#657e95" stroke-width="2.5" marker-end="url(#tip)"/>
+  <rect x="27" y="434" width="288" height="89" rx="12" fill="#eaf7f3"/>
+  <text x="171" y="467" text-anchor="middle" class="label teal">全部或部分成交</text>
+  <text x="171" y="498" text-anchor="middle">按实际仓位设置保护单</text>
+  <rect x="336" y="434" width="288" height="89" rx="12" fill="#eff4ff"/>
+  <text x="480" y="467" text-anchor="middle" class="label blue">确认零成交</text>
+  <text x="480" y="498" text-anchor="middle">释放预留，信号有效可再评估</text>
+  <rect x="645" y="434" width="288" height="89" rx="12" fill="#fff5e4"/>
+  <text x="789" y="467" text-anchor="middle" class="label amber">回报缺失或无法确认</text>
+  <text x="789" y="498" text-anchor="middle">保留额度，按原订单号查单</text>
+  <path d="M27 551 H933" stroke="#d9e4ee"/>
+  <text x="27" y="590" class="label red">切回 REST</text>
+  <text x="182" y="590">后续开仓使用 REST，已发送的委托继续核对，结果未明时禁止补发。</text>
+  <text x="27" y="627" class="label blue">始终用 REST</text>
+  <text x="182" y="627">止损、止盈、撤单、主动平仓和账户对账独立执行。</text>
+</svg>

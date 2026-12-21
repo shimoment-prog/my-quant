@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="552" viewBox="0 0 960 552" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">实盘行情、账户事件和定时核对如何更新工作台</title>
+  <desc id="desc">行情推送用于判断，账户推送触发复查，后台还定期通过币安 REST 查询并核对。页面从本地读取状态，前台约 4 秒，隐藏时约 15 秒。</desc>
+  <style>
+    text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 18px; fill: #374d63; }
+    .head { font-size: 22px; font-weight: 650; fill: #142d46; }
+    .label { font-size: 20px; font-weight: 600; fill: #193651; }
+    .small { font-size: 17px; fill: #476078; }
+    .number { font-size: 18px; font-weight: 600; fill: #fff; text-anchor: middle; }
+    .blue { fill: #1e55ad; }
+    .teal { fill: #006c62; }
+    .amber { fill: #925308; }
+    .red { fill: #a3323b; }
+  </style>
+  <rect x="1" y="1" width="958" height="550" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
+  <text x="28" y="42" class="head">数据来源与触发条件</text>
+  <text x="365" y="42" class="head">交易执行服务 · 分开调度</text>
+  <text x="691" y="42" class="head">币安 REST 长连接</text>
+  <path d="M26 61H934" stroke="#dbe4ec"/>
+  <g>
+    <rect x="25" y="82" width="278" height="88" rx="10" fill="#eef5ff"/>
+    <text class="label blue" x="43" y="117">行情 WebSocket</text>
+    <text x="43" y="147">收盘 K 线、盘口、标记价</text>
+    <rect x="25" y="190" width="278" height="88" rx="10" fill="#eef5ff"/>
+    <text class="label blue" x="43" y="225">账户 WebSocket</text>
+    <text x="43" y="255">成交、委托、资金或配置变化</text>
+    <rect x="25" y="298" width="278" height="88" rx="10" fill="#f1f4f8"/>
+    <text class="label" x="43" y="333">定时核对</text>
+    <text x="43" y="363">临近收盘、到期复查、重连</text>
+    <path d="M303 126H351M303 234H351M303 342H351" stroke="#71869d" stroke-width="2.5"/>
+    <path d="M349 120L359 126L349 132ZM349 228L359 234L349 240ZM349 336L359 342L349 348Z" fill="#71869d"/>
+  </g>
+  <g>
+    <rect x="365" y="82" width="228" height="304" rx="12" fill="#183855"/>
+    <g text-anchor="middle" style="font-size:18px">
+      <text class="label" x="479" y="121" style="fill:#fff">开仓优先读取</text>
+      <text x="479" y="149" style="fill:#d4e7fa">逐秒标记价与盘口</text>
+      <path d="M387 179H571M387 287H571" stroke="#48647c"/>
+      <text class="label" x="479" y="228" style="fill:#fff">清除过期风控快照</text>
+      <text x="479" y="256" style="fill:#d4e7fa">合并事件，复查仓位</text>
+      <text class="label" x="479" y="336" style="fill:#fff">独立后台巡检</text>
+      <text x="479" y="364" style="fill:#d4e7fa">空仓巡检让出开仓资源</text>
+    </g>
+  </g>
+  <g>
+    <rect x="691" y="82" width="244" height="304" rx="12" fill="#eaf8f4"/>
+    <text class="label teal" x="711" y="121">分钟高低点核验</text>
+    <text x="711" y="149">对照近 5 分钟，补齐缺口</text>
+    <path d="M710 179H916M710 287H916" stroke="#b1d9cf"/>
+    <text class="label teal" x="711" y="228">账户与持仓风险</text>
+    <text x="711" y="256">余额、流水、持仓模式与委托</text>
+    <text class="label teal" x="711" y="336">委托与成交</text>
+    <text x="711" y="364">查单、核对持仓和保护单</text>
+    <text x="642" y="161" text-anchor="middle" class="small">按需查询</text>
+    <path d="M593 176H678M691 278H606" stroke="#007c70" stroke-width="2.6"/>
+    <path d="M676 170L687 176L676 182ZM608 272L597 278L608 284Z" fill="#007c70"/>
+    <text x="642" y="308" text-anchor="middle" class="small">返回结果</text>
+  </g>
+  <path d="M479 386V420" stroke="#365b80" stroke-width="2.5"/>
+  <path d="M473 417L479 428L485 417Z" fill="#365b80"/>
+  <rect x="25" y="432" width="910" height="96" rx="12" fill="#f4f7fb"/>
+  <text class="label" x="47" y="470">本地保存与展示</text>
+  <text x="47" y="501">保存任务、成交与分段耗时</text>
+  <path d="M320 480H391" stroke="#365b80" stroke-width="2.5"/>
+  <path d="M389 474L400 480L389 486Z" fill="#365b80"/>
+  <text class="label" x="441" y="470">实盘页面读取本地数据</text>
+  <text x="441" y="501">前台约 4 秒，后台标签页约 15 秒，切回时立即刷新</text>
+</svg>

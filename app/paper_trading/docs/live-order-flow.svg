@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="846" viewBox="0 0 960 846" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">一笔实盘交易从收盘前准备到平仓记账</title>
+  <desc id="desc">顺着左侧实线从准备、信号、盘口和风控走到开仓、保护与平仓。右侧虚线说明每一步何时等待、拒单或重新核对。</desc>
+  <style>
+    text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 18px; fill: #374d63; }
+    .head { font-size: 22px; font-weight: 650; fill: #142d46; }
+    .label { font-size: 20px; font-weight: 600; fill: #193651; }
+    .small { font-size: 17px; fill: #476078; }
+    .number { font-size: 18px; font-weight: 600; fill: #fff; text-anchor: middle; }
+    .blue { fill: #1e55ad; }
+    .teal { fill: #006c62; }
+    .amber { fill: #925308; }
+    .red { fill: #a3323b; }
+  </style>
+  <rect x="1" y="1" width="958" height="844" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
+  <text x="27" y="41" class="head">交易流程</text>
+  <text x="530" y="41" class="head">等待和异常处理</text>
+  <path d="M26 59H934" stroke="#dbe4ec"/>
+  <g transform="translate(0 76)">
+    <rect x="26" width="452" height="86" rx="11" fill="#eef5ff"/>
+    <circle cx="59" cy="43" r="19" fill="#2b61b6"/>
+    <text x="59" y="49" class="number">01</text>
+    <text x="91" y="34" class="label">收盘前 15 秒与 1 秒准备</text>
+    <text x="91" y="63" class="small">预读合约规则，账户推送在线时再预热风控</text>
+    <path d="M478 43H511" stroke="#8194a8" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M508 38L517 43L508 48Z" fill="#8194a8"/>
+    <text x="530" y="34" class="label blue">预读失败</text>
+    <text x="530" y="63">需要时重新查询。准备阶段不下单。</text>
+    <path d="M59 86V102" stroke="#2b61b6" stroke-width="2.5"/>
+    <path d="M53 99L59 108L65 99Z" fill="#2b61b6"/>
+  </g>
+  <g transform="translate(0 186)">
+    <rect x="26" width="452" height="86" rx="11" fill="#eef5ff"/>
+    <circle cx="59" cy="43" r="19" fill="#2b61b6"/>
+    <text x="59" y="49" class="number">02</text>
+    <text x="91" y="34" class="label">用已收盘的 K 线确认信号</text>
+    <text x="91" y="63" class="small">记录参考价、止盈止损价和信号有效期</text>
+    <path d="M478 43H511" stroke="#8194a8" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M508 38L517 43L508 48Z" fill="#8194a8"/>
+    <text x="530" y="34" class="label amber">无信号或信号已失效</text>
+    <text x="530" y="63">过期或已触及止盈止损，等下一次信号。</text>
+    <path d="M59 86V102" stroke="#2b61b6" stroke-width="2.5"/>
+    <path d="M53 99L59 108L65 99Z" fill="#2b61b6"/>
+  </g>
+  <g transform="translate(0 296)">
+    <rect x="26" width="452" height="86" rx="11" fill="#eef5ff"/>
+    <circle cx="59" cy="43" r="19" fill="#2b61b6"/>
+    <text x="59" y="49" class="number">03</text>
+    <text x="91" y="34" class="label">并行核对标记价、盘口与风控</text>
+    <text x="91" y="63" class="small">核验逐秒高低点，检查 20 档报价和深度</text>
+    <path d="M478 43H511" stroke="#8194a8" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M508 38L517 43L508 48Z" fill="#8194a8"/>
+    <text x="530" y="34" class="label amber">价格或深度不满足要求</text>
+    <text x="530" y="63">在有效期内等新报价，再核验标记价。</text>
+    <path d="M59 86V102" stroke="#2b61b6" stroke-width="2.5"/>
+    <path d="M53 99L59 108L65 99Z" fill="#2b61b6"/>
+  </g>
+  <g transform="translate(0 406)">
+    <rect x="26" width="452" height="86" rx="11" fill="#eef5ff"/>
+    <circle cx="59" cy="43" r="19" fill="#2b61b6"/>
+    <text x="59" y="49" class="number">04</text>
+    <text x="91" y="34" class="label">复查持仓模式、合约设置与风险</text>
+    <text x="91" y="63" class="small">核对资金、敞口、日亏损、持仓和委托</text>
+    <path d="M478 43H511" stroke="#8194a8" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M508 38L517 43L508 48Z" fill="#8194a8"/>
+    <text x="530" y="34" class="label red">对账失败或超出限额</text>
+    <text x="530" y="63">对账失败先重试，触及风控限额则拒单。</text>
+    <path d="M59 86V102" stroke="#2b61b6" stroke-width="2.5"/>
+    <path d="M53 99L59 108L65 99Z" fill="#2b61b6"/>
+  </g>
+  <g transform="translate(0 516)">
+    <rect x="26" width="452" height="86" rx="11" fill="#eef5ff"/>
+    <circle cx="59" cy="43" r="19" fill="#2b61b6"/>
+    <text x="59" y="49" class="number">05</text>
+    <text x="91" y="34" class="label">按账户模式选择开仓通道</text>
+    <text x="91" y="63" class="small">预留额度并落库，经 REST 或 WS 发 IOC 单</text>
+    <path d="M478 43H511" stroke="#8194a8" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M508 38L517 43L508 48Z" fill="#8194a8"/>
+    <text x="530" y="34" class="label amber">零成交或结果不明</text>
+    <text x="530" y="63">零成交可等新报价。结果不明按原订单号查单。</text>
+    <path d="M59 86V102" stroke="#2b61b6" stroke-width="2.5"/>
+    <path d="M53 99L59 108L65 99Z" fill="#2b61b6"/>
+  </g>
+  <g transform="translate(0 626)">
+    <rect x="26" width="452" height="86" rx="11" fill="#eaf8f4"/>
+    <circle cx="59" cy="43" r="19" fill="#007c70"/>
+    <text x="59" y="49" class="number">06</text>
+    <text x="91" y="34" class="label">确认成交，先设止损再设止盈</text>
+    <text x="91" y="63" class="small">按实际仓位经 REST 设置并核验保护单</text>
+    <path d="M478 43H511" stroke="#8194a8" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M508 38L517 43L508 48Z" fill="#8194a8"/>
+    <text x="530" y="34" class="label red">保护单待确认</text>
+    <text x="530" y="63">优先复查止损，异常时告警并核对仓位。</text>
+    <path d="M59 86V102" stroke="#007c70" stroke-width="2.5"/>
+    <path d="M53 99L59 108L65 99Z" fill="#007c70"/>
+  </g>
+  <g transform="translate(0 736)">
+    <rect x="26" width="452" height="86" rx="11" fill="#eaf8f4"/>
+    <circle cx="59" cy="43" r="19" fill="#007c70"/>
+    <text x="59" y="49" class="number">07</text>
+    <text x="91" y="34" class="label">确认平仓并记账</text>
+    <text x="91" y="63" class="small">核实空仓，清理遗留保护单，核算净盈亏</text>
+    <path d="M478 43H511" stroke="#8194a8" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M508 38L517 43L508 48Z" fill="#8194a8"/>
+    <text x="530" y="34" class="label red">还有剩余仓位</text>
+    <text x="530" y="63">提醒核对余仓和保护单，暂不结算整笔。</text>
+  </g>
+</svg>

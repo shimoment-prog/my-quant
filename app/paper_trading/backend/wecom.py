@@ -4,7 +4,7 @@ import json
 import math
 import re
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_FLOOR
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -69,7 +69,38 @@ def entry_signal_expiry_ms(task, signal_time_ms):
     return signal_time_ms + INTERVAL_MS[task["interval"]]
 
 
-def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_size=None):
+def _trigger_text(value, entry, side, quantity, places=2):
+    if value is None:
+        return "—"
+    text = _price(value, places, grouped=True)
+    if entry is None or Decimal(str(entry)) <= 0:
+        return text
+    entry = Decimal(str(entry))
+    move = Decimal(str(value)) - entry
+    text += f" 距离开仓 {abs(move) / entry:.2%}"
+    direction = {1: 1, -1: -1, "long": 1, "short": -1}.get(side)
+    if direction is None or quantity is None:
+        return text
+    # Linear USDT contracts. Quantity already reflects leverage.
+    pnl = move * direction * abs(Decimal(str(quantity)))
+    if not pnl:
+        return text + " 预计盈亏 0.00U"
+    return text + f" 预计{'盈利' if pnl > 0 else '亏损'} {abs(pnl):,.2f}U"
+
+
+def _signal_quantity(account, reference, qty_step):
+    # Paper alerts precede the fill. Estimate at the signal price, never a later quote.
+    amount = Decimal(str(account["order_amount"]))
+    if account["sizing"] == "margin":
+        amount *= Decimal(str(account["leverage"]))
+    quantity = amount / Decimal(str(reference))
+    if qty_step:
+        step = Decimal(str(qty_step))
+        quantity = (quantity / step).to_integral_value(rounding=ROUND_FLOOR) * step
+    return quantity
+
+
+def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_size=None, qty_step=None):
     signal = event["data"]
     stamp = signal["signal_time_ms"]
     confirmed = datetime.fromtimestamp(stamp / 1000, BEIJING)
@@ -82,10 +113,16 @@ def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_
     interval = task["interval"]
     period = interval[:-1] + {"m": "分钟", "h": "小时", "d": "天"}[interval[-1]]
     price_places = -Decimal(str(tick_size)).normalize().as_tuple().exponent if tick_size else 0
+    reference = signal["entry_reference"]
+    quantity = _signal_quantity(account, reference, qty_step)
+
+    def trigger(key):
+        return _trigger_text(signal[key], reference, signal["side"], quantity or None, price_places)
+
     current_price = "暂不可用"
     if (isinstance(latest_quote_ms, (int, float)) and abs(latest_quote_ms - stamp) <= QUOTE_MAX_OFFSET_MS
             and isinstance(latest_price, (int, float)) and math.isfinite(latest_price) and latest_price > 0):
-        current_price = _price(latest_price, price_places)
+        current_price = _price(latest_price, price_places, grouped=True)
     lines = [
         "😊模拟交易开仓提醒",
         "",
@@ -94,15 +131,16 @@ def entry_message(task, event, latest_price=None, latest_quote_ms=None, *, tick_
         f"品种：{task['symbol']}",
         f"周期：{period}",
         "",
-        f"进场参考价：{_price(signal['entry_reference'], price_places)}",
+        f"进场参考价：{_price(reference, price_places, grouped=True)}",
         f"当前价格：{current_price}",
-        f"止损价格：{_price(signal['initial_stop'], price_places)}",
     ]
     if signal.get("target") is not None:
-        lines.append(f"止盈价格：{_price(signal['target'], price_places)}")
+        lines.append(f"止盈触发价：{trigger('target')}")
     elif signal.get("activation_level") is not None:
-        lines.append(f"追踪启动价：{_price(signal['activation_level'], price_places)}")
+        lines.append(f"追踪启动价：{_price(signal['activation_level'], price_places, grouped=True)}")
     lines.extend((
+        f"止损触发价：{trigger('initial_stop')}",
+        "盈亏按进场参考价估算，未计手续费和滑点。" if quantity else "按进场参考价估算，下单数量不足一个合约步长。",
         "",
         f"{sizing}：{_price(account['order_amount'])} USDT",
         f"杠杆：{_price(account['leverage'])}倍",
@@ -144,6 +182,10 @@ def live_trade_message(environment, event_type, task, details):
 
     quantity = details.get("exact_quantity", details.get("quantity"))
     quantity_text = f"{Decimal(str(quantity)):f} {asset}" if quantity is not None else "—"
+
+    def trigger(key):
+        return _trigger_text(details.get(key), details.get("entry_fill"), details.get("side"), quantity)
+
     name = " ".join(task.get("name", "—").splitlines())
     lines = [
         "😊 实盘交易开仓提醒" if opened else "✅ 实盘交易平仓提醒",
@@ -167,8 +209,8 @@ def live_trade_message(environment, event_type, task, details):
             f"进场参考价：{price('entry_reference')}",
             f"实际成交均价：{price('entry_fill')}",
             f"成交数量：{quantity_text}",
-            f"止损触发价：{price('stop')}",
-            f"止盈触发价：{price('target')}",
+            f"止盈触发价：{trigger('target')}",
+            f"止损触发价：{trigger('stop')}",
             f"保护单：{protection_status}",
             "",
             f"开仓保证金设置：{usdt('margin')}",
@@ -182,7 +224,21 @@ def live_trade_message(environment, event_type, task, details):
             f"开仓均价：{price('entry_fill')}",
             f"平仓均价：{price('exit_fill')}",
             f"平仓数量：{quantity_text}",
-            f"本单净盈亏：{usdt('net_pnl', '无法完整核算', signed=True)}",
+        ))
+        fees_pending = details.get("fee_complete") is False
+        funding_pending = details.get("funding_unallocated")
+        if fees_pending:
+            pending = "手续费待核算、资金费待核算" if funding_pending else "手续费待核算"
+            lines.append(f"本单净盈亏：{pending}")
+        elif funding_pending:
+            if details.get("pnl_before_funding") is not None:
+                lines.append(f"扣费后盈亏（未含资金费）：{usdt('pnl_before_funding', signed=True)}")
+            lines.append("本单净盈亏：资金费待核算")
+        else:
+            lines.append(f"本单净盈亏：{usdt('net_pnl', '无法完整核算', signed=True)}")
+            if details.get("net_pnl") is not None and details.get("funding_source") == "rate":
+                lines.append("资金费按结算费率核算")
+        lines.extend((
             f"平仓后账户资金总额：{usdt('account_equity')}",
             "",
             f"开仓时间：{stamp('entry_time_ms')}",

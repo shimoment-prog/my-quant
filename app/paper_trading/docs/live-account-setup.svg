@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="570" viewBox="0 0 960 570" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">账户持仓模式与合约设置</title>
+  <desc id="desc">测试环境可修改并回读持仓模式、合约保证金模式和杠杆。正式环境人工设置持仓模式和保证金模式。</desc>
+  <style>
+    text { font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; font-size: 18px; fill: #374d63; }
+    .head { font-size: 22px; font-weight: 650; fill: #142d46; }
+    .label { font-size: 20px; font-weight: 600; fill: #193651; }
+    .small { font-size: 17px; fill: #476078; }
+    .number { font-size: 18px; font-weight: 600; fill: #fff; text-anchor: middle; }
+    .blue { fill: #1e55ad; }
+    .teal { fill: #006c62; }
+    .amber { fill: #925308; }
+    .red { fill: #a3323b; }
+  </style>
+  <rect x="1" y="1" width="958" height="568" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
+  <text x="26" y="43" class="head">持仓模式与合约配置在哪里修改？</text>
+  <text x="934" y="42" text-anchor="end" class="small">测试账户与正式子账户分开管理</text>
+  <rect x="26" y="72" width="444" height="88" rx="11" fill="#eaf2ff"/>
+  <text x="248" y="105" class="label blue" text-anchor="middle">账户风控 · 整个账户</text>
+  <text x="248" y="138" text-anchor="middle">跟随币安 / 单向持仓 / 双向持仓</text>
+  <path d="M248 160v21m-6 -7l6 7 6 -7" fill="none" stroke="#607d99" stroke-width="2"/>
+  <rect x="26" y="186" width="444" height="88" rx="11" fill="#e4f6f1"/>
+  <text x="248" y="219" class="label teal" text-anchor="middle">测试账户 · 确认后才切换</text>
+  <text x="248" y="252" text-anchor="middle">检查所有合约的仓位、挂单和待开仓信号</text>
+  <path d="M248 274v21m-6 -7l6 7 6 -7" fill="none" stroke="#607d99" stroke-width="2"/>
+  <rect x="26" y="300" width="444" height="88" rx="11" fill="#e4f6f1"/>
+  <text x="248" y="333" class="label teal" text-anchor="middle">设置并核验持仓模式</text>
+  <text x="248" y="366" text-anchor="middle">API 切换成功后回读，再保存风控限额</text>
+  <rect x="26" y="414" width="444" height="88" rx="11" fill="#fff4e1"/>
+  <text x="248" y="447" class="label amber" text-anchor="middle">正式子账户 · 手动切换</text>
+  <text x="248" y="480" text-anchor="middle">工作台只核验实际持仓模式</text>
+  <rect x="490" y="72" width="444" height="88" rx="11" fill="#eaf2ff"/>
+  <text x="712" y="105" class="label blue" text-anchor="middle">启动或恢复任务 · 当前合约</text>
+  <text x="712" y="138" text-anchor="middle">全仓或逐仓 / 杠杆倍数</text>
+  <path d="M712 160v21m-6 -7l6 7 6 -7" fill="none" stroke="#607d99" stroke-width="2"/>
+  <rect x="490" y="186" width="444" height="88" rx="11" fill="#e4f6f1"/>
+  <text x="712" y="219" class="label teal" text-anchor="middle">测试账户 · 仅同步差异</text>
+  <text x="712" y="252" text-anchor="middle">写入前检查多空仓位、普通挂单与条件单</text>
+  <path d="M712 274v21m-6 -7l6 7 6 -7" fill="none" stroke="#607d99" stroke-width="2"/>
+  <rect x="490" y="300" width="444" height="88" rx="11" fill="#e4f6f1"/>
+  <text x="712" y="333" class="label teal" text-anchor="middle">先同步保证金模式，再同步杠杆</text>
+  <text x="712" y="366" text-anchor="middle">逐项回读确认，自动追加保证金只核验</text>
+  <rect x="490" y="414" width="444" height="88" rx="11" fill="#fff4e1"/>
+  <text x="712" y="447" class="label amber" text-anchor="middle">正式子账户 · 手动设置全仓或逐仓</text>
+  <text x="712" y="480" text-anchor="middle">沿用原有开仓前杠杆校验与调整规则</text>
+  <text x="480" y="543" class="red" text-anchor="middle">核验失败时停止后续修改。不会为切换设置自动平仓、撤单或重复发送结果未明的请求。</text>
+</svg>

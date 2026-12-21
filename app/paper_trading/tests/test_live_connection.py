@@ -3,7 +3,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 from app.paper_trading.backend.binance_execution import ExchangeError
 from app.paper_trading.backend.live import LiveService
@@ -41,7 +41,7 @@ class LiveConnectionTests(unittest.TestCase):
         self.assertFalse(state["enabled"])
         self.assertFalse(state["configured"])
         self.assertNotIn("example-", json.dumps(state))
-        self.assertEqual(self.exchange.method_calls, [call.account(), call.account()])
+        self.assertEqual(self.exchange.method_calls, [call.account(), call.close_transport(ANY)] * 2)
 
     def test_failed_probe_preserves_saved_credentials_and_status(self):
         self.service.api_connection({"api_key": "example-key", "api_secret": "example-secret"}, save=True)

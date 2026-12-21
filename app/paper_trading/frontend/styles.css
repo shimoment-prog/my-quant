@@ -23,6 +23,19 @@
 }
 .rename-task-dialog::backdrop { background: #10141c80; }
 .rename-task-dialog .actions { justify-content: flex-end; }
+#wecom-dialog.is-split { width: min(520px, calc(100% - 24px)); max-height: 92dvh; overflow: auto; }
+#wecom-forms form { margin-top: 16px; }
+#wecom-dialog.is-split form { padding: 15px; border-radius: 10px; border: 1px solid var(--line); }
+#wecom-forms h3 { font-size: 14px; }
+#wecom-forms .wecom-status { font-size: 12px; font-weight: 500; }
+#wecom-forms .row, #wecom-forms .actions { flex-wrap: wrap; gap: 8px; }
+#wecom-forms .form-note { margin: 6px 0; }
+#wecom-forms .field input { width: 100%; }
+#wecom-forms .wecom-result { font-size: 12px; margin-top: 8px; }
+@media (max-width: 420px) {
+  #wecom-dialog.is-split { padding: 15px; }
+  #wecom-dialog.is-split form { padding: 12px; }
+}
 
 .new-folder {
   align-self: flex-start;
@@ -80,11 +93,15 @@
   background: var(--soft);
 }
 .mode-switch .button { background: transparent; border-color: transparent; white-space: nowrap; }
-.mode-switch .button[aria-pressed="true"] { color: var(--primary); background: var(--surface); border-color: var(--line); }
-.mode-switch [data-environment="production"][aria-pressed="true"] { color: var(--warning); }
+.mode-switch .button[aria-pressed="true"] { color: var(--primary); background: var(--surface); border-color: var(--line); font-weight: 600; }
+.mode-switch [data-environment="production"][aria-pressed="true"] {
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 9%, var(--surface));
+  border-color: color-mix(in srgb, var(--warning) 34%, var(--line));
+}
 .app-header .mode-switch { margin-right: auto; }
 .app-header .brand { flex-shrink: 0; }
-.live-heading { flex-wrap: wrap; }
+.app-header .header-actions { flex-shrink: 0; }
 .live-environment {
   display: flex;
   justify-content: space-between;
@@ -98,8 +115,18 @@
   background: var(--surface);
 }
 .live-environment p { color: var(--muted); font-size: 12px; }
+.live-environment h1 { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 20px; margin-bottom: 5px; }
+.live-environment .funds-label {
+  color: var(--primary);
+  background: var(--selected);
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-size: 11px;
+  font-weight: 600;
+}
 .live-environment.is-production { border-left-color: var(--warning); }
-.live-environment.is-production h2 { color: var(--warning); }
+.live-environment.is-production h1 { color: var(--warning); }
+.live-environment.is-production .funds-label { background: color-mix(in srgb, var(--warning) 12%, var(--surface)); color: var(--warning); }
 .status.recovering { color: var(--warning); background: color-mix(in srgb, var(--warning) 10%, var(--surface)); }
 .status.waiting, .status.protecting { color: var(--primary); background: color-mix(in srgb, var(--primary) 9%, var(--surface)); }
 .status.takeover { color: var(--purple); background: color-mix(in srgb, var(--purple) 9%, var(--surface)); }
@@ -109,14 +136,24 @@
 .live-task-operations .subtitle { margin-top: 8px; }
 .live-archive-toggle { width: 100%; }
 .live-trade-summary { padding-top: 14px; border-top: 1px solid var(--line); }
+#live-trade-list :is(th, td):nth-last-child(-n+4) { text-align: right; }
 .live-price-chart { height: 340px; }
 .live-oscillator-chart { height: 128px; border-top: 1px solid var(--line); }
 .live-dialog { width: min(560px, calc(100% - 28px)); }
-@media (max-width: 680px) {
-  .app-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; height: auto; }
-  .app-header .mode-switch { grid-column: 1 / -1; grid-row: 2; }
-  .header-actions { justify-content: flex-end; flex-wrap: wrap; }
+@media (max-width: 980px) {
   .header-actions > .connection-label { display: none; }
+}
+@media (max-width: 780px) {
+  .app-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; height: auto; gap: 10px; }
+  .app-header .mode-switch { grid-column: 1 / -1; grid-row: 2; width: 100%; }
+  .app-header .mode-switch .button { flex: 1 0 auto; padding-inline: 6px; }
+  .header-actions { justify-content: flex-end; flex-wrap: wrap; }
+}
+@media (max-width: 385px) {
+  .app-header .brand-mark { display: none; }
+  .app-header .brand { font-size: 14px; }
+  .app-header .header-actions .button { padding-inline: 7px; }
+  .app-header .mode-switch .button { padding-inline: 3px; }
 }
 @media (max-width: 600px) {
   .live-price-chart { height: 290px; }

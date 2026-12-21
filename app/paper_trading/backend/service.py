@@ -313,7 +313,8 @@ class Manager:
                     continue
                 task = rt.task
                 quote = (rt.engine.state["last_price"], rt.engine.state["last_quote_timestamp_ms"])
-                tick_size = (rt.engine.state["filters"] or {}).get("tick_size")
+                filters = rt.engine.state["filters"] or {}
+                tick_size, qty_step = filters.get("tick_size"), filters.get("qty_step")
                 with self.wecom_lock:
                     webhook = self.wecom_webhook
             signal_time = event["data"]["signal_time_ms"]
@@ -322,7 +323,7 @@ class Manager:
                 result = self._event("wecom_expired", "开仓信号已过期，未发送", event_data)
             else:
                 try:
-                    send_message(webhook, entry_message(task, event, *quote, tick_size=tick_size))
+                    send_message(webhook, entry_message(task, event, *quote, tick_size=tick_size, qty_step=qty_step))
                     result = self._event("wecom_sent", "企业微信已接收开仓信号", event_data)
                 except WeComError as exc:
                     result = self._event("wecom_failed", str(exc), event_data)

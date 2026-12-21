@@ -16,6 +16,7 @@ from unittest.mock import Mock, patch
 from app.paper_trading.backend.engine import KELTNER_STRATEGY_ID
 from app.paper_trading.backend.live import LiveService
 from app.paper_trading.backend.storage import Store
+from app.paper_trading.backend.wecom import WeComError
 from app.paper_trading.server import handler_for
 
 
@@ -23,6 +24,8 @@ WEBHOOK_PREFIX = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key="
 PAPER_WEBHOOK = WEBHOOK_PREFIX + "11111111-1111-1111-1111-111111111111"
 DEMO_WEBHOOK = WEBHOOK_PREFIX + "22222222-2222-2222-2222-222222222222"
 PRODUCTION_WEBHOOK = WEBHOOK_PREFIX + "33333333-3333-3333-3333-333333333333"
+TRADE_WEBHOOK = WEBHOOK_PREFIX + "44444444-4444-4444-4444-444444444444"
+ALERT_WEBHOOK = WEBHOOK_PREFIX + "55555555-5555-5555-5555-555555555555"
 RISK = {"margin": 100, "leverage": 5, "slippage_bps": 20, "max_loss": 100, "signal_ttl_seconds": 360}
 
 
@@ -85,6 +88,40 @@ class LiveEnvironmentTests(unittest.TestCase):
         self.assertEqual(response.status, status, data)
         return data
 
+    def test_entry_transport_requires_same_origin_explicit_account_and_production_confirmation(self):
+        self.set_handler()
+        def change(body, env="production", origin="local", status=200):
+            query = f"?environment={env}" if env else ""
+            return self.request("/entry-transport" + query, method="POST", body=body, origin=origin, status=status)
+
+        auto = {"environment": "production", "mode": "auto"}
+        self.assertEqual(self.demo.snapshot()["entry_transport"]["mode"], "rest")
+        change(auto, origin=None, status=403)
+        change(auto, env="", status=400)
+        change(auto, env="demo", status=400)
+        change(auto, status=400)
+        change(dict(auto, mode="ws"), status=400)
+        saved = change(dict(auto, confirm_production=True))
+        self.assertEqual((saved["mode"], saved["route"]), ("auto", "REST"))
+        self.assertFalse(self.production.enabled)
+        self.assertEqual(self.demo.snapshot()["entry_transport"]["mode"], "rest")
+        self.assertEqual(self.service("production").snapshot()["entry_transport"], saved)
+        self.assertEqual(change(dict(auto, mode="rest"))["mode"], "rest")
+        self.assertEqual(change(dict(auto, environment="demo"), env="demo")["mode"], "auto")
+        self.exchange_factory.assert_not_called()
+
+    def test_position_mode_only_accepts_an_explicit_same_origin_account(self):
+        self.set_handler()
+        form = dict(environment="demo", max_notional=6000, daily_loss=40, position_mode="follow")
+        path = "/limits?environment=demo"
+        self.request(path, method="POST", body=form, status=403)
+        self.request("/limits?environment=production", method="POST", body=form, origin="local", status=400)
+        self.request("/limits", method="POST", body=form, origin="local", status=400)
+        self.request(path, method="POST", body=dict(form, position_mode="hedge"), origin="local", status=400)
+        self.request(path, method="POST", body=form, origin="local")
+        self.assertEqual(self.request("?environment=demo")["limits"]["max_notional"], 6000)
+        self.assertIsNone(self.request("?environment=production")["limits"]["max_notional"])
+
     def test_environment_scopes_every_task_and_account_route(self):
         self.set_handler(primary=self.production)
         self.assertEqual(self.request()["environment"], "production")
@@ -123,6 +160,26 @@ class LiveEnvironmentTests(unittest.TestCase):
         deleted = self.request(path + "?environment=production", method="DELETE")
         self.assertEqual(deleted, {"deleted": True})
         self.request(path + "?environment=production", status=404)
+
+    def test_tolerance_is_per_task_and_old_clients_default_to_zero(self):
+        self.set_handler()
+        for environment in ("demo", "production"):
+            with self.subTest(environment=environment):
+                query = f"?environment={environment}"
+                self.assertTrue(self.request(query)["supports_entry_tolerance"])
+                base = {"source_task_id": "paper-eth", **RISK}
+                old = self.request("/tasks" + query, method="POST", status=201, body=base)
+                self.assertEqual(old["config"]["entry_tolerance_bps"], 0)
+                new = self.request("/tasks" + query, method="POST", status=201,
+                                   body={**base, "entry_tolerance_bps": 4})
+                self.assertEqual(new["config"]["entry_tolerance_bps"], 4)
+                path = f"/tasks/{new['id']}{query}"
+                self.request(path, method="PATCH", body={"entry_tolerance_bps": 2.5})
+                for invalid in (-1, 500.01, True, "8", None):
+                    self.request(path, method="PATCH", body={"entry_tolerance_bps": invalid}, status=400)
+                edited = self.request(path, method="PATCH", body={"margin": 80})
+                self.assertEqual(edited["config"]["entry_tolerance_bps"], 2.5)
+                self.assertEqual(self.request(f"/tasks/{old['id']}{query}")["task"]["config"]["entry_tolerance_bps"], 0)
 
     def test_signal_lifetime_can_be_extended_on_create_and_edit(self):
         self.set_handler()
@@ -270,6 +327,81 @@ class LiveEnvironmentTests(unittest.TestCase):
             else:
                 self.assertIn("🔴 实盘交易告警 · 交易连接异常", send.call_args.args[1])
                 self.assertIn("原因：币安请求失败", send.call_args.args[1])
+
+    def test_production_channels_upgrade_reopen_and_test_separately(self):
+        self.set_handler()
+        path = "/notifications/wecom"
+        query = "?environment=production"
+        self.request(path + query, method="POST", body={"webhook": PRODUCTION_WEBHOOK})
+        def configure(channel, webhook):
+            response = self.request(path + query, method="POST", body={"channel": channel, "webhook": webhook})
+            self.assertNotIn(WEBHOOK_PREFIX, json.dumps(response))
+            return response["wecom_channels"]
+        def test_robot(channel):
+            self.request(path + "/test" + query, method="POST", body={"channel": channel})
+        self.assertEqual(configure("alerts", ALERT_WEBHOOK), {"trades": "legacy", "alerts": "configured"})
+        with patch("app.paper_trading.backend.live.send_message") as send:
+            test_robot("trades")
+            test_robot("alerts")
+            self.assertEqual(configure("trades", TRADE_WEBHOOK), {"trades": "configured", "alerts": "configured"})
+            test_robot("trades")
+            test_robot("alerts")
+        self.assertEqual([c.args[0] for c in send.call_args_list],
+                         [PRODUCTION_WEBHOOK, ALERT_WEBHOOK, TRADE_WEBHOOK, ALERT_WEBHOOK])
+        self.assertIn("开仓与平仓通知", send.call_args_list[2].args[1])
+        self.assertIn("其他通知与告警", send.call_args_list[3].args[1])
+        reopened = self.service("production")
+        self.assertEqual(reopened._wecom_routes, {"trades": TRADE_WEBHOOK, "alerts": ALERT_WEBHOOK})
+        for channel in ("trades", "alerts"):
+            self.assertEqual(reopened._webhook_path(channel).stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(WEBHOOK_PREFIX, json.dumps(reopened.snapshot()))
+        self.assertEqual(self.demo.snapshot()["notifications"], {"wecom_configured": False})
+        self.assertEqual(self.paper_store.read_wecom_webhook(), PAPER_WEBHOOK)
+
+    def test_invalid_channel_or_wrong_environment_never_sends_or_overwrites(self):
+        self.set_handler()
+        self.production.configure_wecom(TRADE_WEBHOOK, "trades")
+        with patch("app.paper_trading.backend.live.send_message") as send:
+            for suffix in ("", "/test"):
+                for environment, channel in (("demo", "trades"), ("production", "../demo"),
+                                             ("production", ""), ("production", None), ("production", [])):
+                    self.request(f"/notifications/wecom{suffix}?environment={environment}", method="POST",
+                                 body={"channel": channel, "webhook": ALERT_WEBHOOK}, status=400)
+            self.request("/notifications/wecom/test?environment=production", method="POST",
+                         body={"channel": "alerts"}, status=400)
+            self.request("/notifications/wecom?environment=production", method="POST",
+                         body={"channel": "trades", "webhook": "https://example.invalid/"}, status=400)
+            send.assert_not_called()
+        self.assertEqual(self.production._wecom_routes, {"trades": TRADE_WEBHOOK})
+
+    def test_each_production_delivery_uses_its_own_destination_including_retries(self):
+        service = self.production
+        service.configure_wecom(ALERT_WEBHOOK, "alerts")
+        kinds = ("entry_filled", "protection_failed", "protection_confirmed", "closed", "connection", "residual")
+        with service.lock, service.db:
+            for kind in kinds:
+                service._journal(None, kind, "事件", {}, notify=True)
+        def deliver(outcomes=None):
+            service.draining.clear()
+            with patch.object(service.draining, "wait", side_effect=lambda _: service.draining.set()), \
+                 patch("app.paper_trading.backend.live.send_message", side_effect=outcomes) as send:
+                service._deliver()
+            return [call.args[0] for call in send.call_args_list]
+        self.assertEqual(deliver([WeComError("offline"), None, None]), [ALERT_WEBHOOK] * 3)
+        service.configure_wecom(TRADE_WEBHOOK, "trades")
+        self.assertEqual(deliver(), [TRADE_WEBHOOK] * 3)
+        service.clock = lambda: 30_000
+        self.assertEqual(deliver(), [ALERT_WEBHOOK])
+        self.assertEqual(service.db.execute("SELECT COUNT(*) FROM events WHERE delivery='pending'").fetchone()[0], 0)
+
+    def test_alerts_wait_when_only_trade_notifications_are_configured(self):
+        service = self.production
+        service.configure_wecom(TRADE_WEBHOOK, "trades")
+        with service.lock, service.db:
+            service._journal(None, "rejected", "未开仓", {}, notify=True)
+            service._journal(None, "closed", "已平仓", {}, notify=True)
+        row, target = service._pending_notice()
+        self.assertEqual((row["type"], target), ("closed", TRADE_WEBHOOK))
 
     def test_startup_credentials_and_production_gate(self):
         self.production.start()

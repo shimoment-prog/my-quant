@@ -206,6 +206,12 @@ def handler_for(manager, port, live_service=None, *, alternate_live_service=None
                 raise ValueError("请选择合约测试或正式子账户")
             environment = requested[0] if requested else live_service.environment
             connection = self.command == "POST" and parts in (["connection"], ["connection", "check"])
+            transport = self.command == "POST" and parts == ["entry-transport"]
+            if transport:
+                if self.headers.get("Origin") != "http://" + self.headers["Host"]:
+                    raise PermissionError("请在本机交易工作台切换开仓通道")
+                if not requested:
+                    raise ValueError("请明确指定交易环境")
             if connection:
                 if self.headers.get("Origin") != "http://" + self.headers["Host"]:
                     raise PermissionError("请在本机实盘交易页面配置 API")
@@ -227,6 +233,8 @@ def handler_for(manager, port, live_service=None, *, alternate_live_service=None
                 return self._send({"error": "交易工作台正在关闭"}, 503)
             if connection:
                 return self._send(service.api_connection(body, save=len(parts) == 1))
+            if transport:
+                return self._send(service.set_entry_transport(self._body()))
             if self.command == "GET":
                 if not parts:
                     return self._send(self._live_snapshot(service.snapshot()))
@@ -235,17 +243,26 @@ def handler_for(manager, port, live_service=None, *, alternate_live_service=None
                 if len(parts) == 2 and parts[0] == "tasks":
                     return self._send(service.detail(parts[1]))
             elif self.command == "POST":
-                if parts == ["notifications", "wecom"]:
-                    return self._send(service.configure_wecom(self._body().get("webhook")))
-                if parts == ["notifications", "wecom", "test"]:
-                    self._body()
-                    return self._send(service.test_wecom())
+                if parts in (["notifications", "wecom"], ["notifications", "wecom", "test"]):
+                    body = self._body()
+                    if "channel" in body and not isinstance(body["channel"], str):
+                        raise ValueError("无效的企微通知类型")
+                    channel = body.get("channel")
+                    if len(parts) == 3:
+                        return self._send(service.test_wecom(channel))
+                    return self._send(service.configure_wecom(body.get("webhook"), channel))
                 if parts == ["tasks"]:
                     return self._send(service.create(self._body()), 201)
                 if parts == ["task-folders"]:
                     return self._send(service.save_task_folder(self._body().get("name")), 201)
                 if parts == ["limits"]:
-                    return self._send(service.set_limits(self._body()))
+                    body = self._body()
+                    if "position_mode" in body or "confirm_mode_change" in body:
+                        if not requested or body.get("environment") != environment:
+                            raise ValueError("请明确指定同一个交易环境")
+                        if self.headers.get("Origin") != "http://" + self.headers["Host"]:
+                            raise PermissionError("请在本机交易工作台设置持仓模式")
+                    return self._send(service.set_limits(body))
                 if len(parts) == 1 and parts[0] in {"pause", "resume"}:
                     if self.headers.get("Content-Length", "0") != "0":
                         self._body()

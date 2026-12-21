@@ -31,6 +31,11 @@ CONTRACT = {
 }
 
 
+def mark_history(symbol, start, end, high="100", low="100"):
+    return [[stamp, "100", high, low, "100", "0", stamp + 59_999]
+            for stamp in range(start // 60_000 * 60_000, end, 60_000)]
+
+
 class LiveExecutionTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -57,7 +62,7 @@ class LiveExecutionTests(unittest.TestCase):
         self.market.query_algo.side_effect = lambda symbol, identifier: self.algos.get(identifier)
         self.market.protect.side_effect = self.remember_protection
         self.market.cancel_algo.side_effect = lambda symbol, identifier: self.algos.pop(identifier)
-        self.market.mark_history.return_value = [[0, "100", "100", "100"]]
+        self.market.mark_history.side_effect = mark_history
         self.market.mark.side_effect = lambda symbol: {"time": self.now, "markPrice": "100"}
         self.market.symbol_config.return_value = {
             "marginType": "ISOLATED", "isAutoAddMargin": False, "leverage": "5", "maxNotionalValue": "5000",
@@ -388,7 +393,7 @@ class LiveExecutionTests(unittest.TestCase):
                 self.close_service()
                 self.open_service()
                 self.now += 30_000
-                self.market.mark_history.return_value = [[0, "100", high, low]]
+                self.market.mark_history.side_effect = lambda *args: mark_history(*args, high=high, low=low)
                 self.tick()
                 detail = self.service.detail(self.task_id)
                 self.assertIsNone(detail["task"]["signal"])
@@ -416,6 +421,64 @@ class LiveExecutionTests(unittest.TestCase):
                 self.assertEqual((symbol, actual_side, limit), (SYMBOL, expected_side, Decimal(expected_limit)))
                 self.assertGreater(quantity, 0)
                 self.assertTrue(identifier.startswith("qe"))
+
+    def test_entry_tolerance_and_book_slippage_use_the_stricter_limit(self):
+        for side, bps, slip, ask, bid, expected in (
+            ("long", 4, 1, "100.04", "100.03", "100.04"),
+            ("short", 4, 1, "99.97", "99.96", "99.96"),
+            ("long", 4, 1, "100.01", "100.00", "100.02"),
+            ("short", 4, 1, "100.01", "100.00", "99.99"),
+            ("long", 3.5, 20, "100.03", "100.02", "100.03"),
+            ("short", 3.5, 20, "99.98", "99.97", "99.97"),
+        ):
+            with self.subTest(side=side, bps=bps, ask=ask):
+                self.signal(side)
+                self.market.ioc.reset_mock()
+                signal = self.service.tasks[self.task_id]["signal"]
+                signal["config"].update(entry_tolerance_bps=bps, slippage_bps=slip)
+                self.set_book("100.05", "99.95")
+                self.tick()
+                self.market.ioc.assert_not_called()
+                first = next(e["data"] for e in self.service.detail(self.task_id)["events"]
+                             if e["type"] == "entry_quote")
+                self.assertFalse(first["price_ok"])
+                self.assertEqual(first["adverse_bps"], 5)
+                self.set_book(ask, bid)
+                self.tick()
+                self.market.ioc.assert_called_once()
+                self.assertEqual(self.market.ioc.call_args.args[3], Decimal(expected))
+                submit = next(e["data"] for e in self.service.detail(self.task_id)["events"]
+                              if e["type"] == "entry_submit")
+                self.assertEqual(Decimal(submit["limit_price"]), Decimal(expected))
+                self.assertEqual(submit["entry_tolerance_bps"], bps)
+                self.assertEqual(signal["reference"], 100)
+
+    def test_edit_and_restart_keep_legacy_waiting_signal_strict(self):
+        self.set_book("100.01", "100.00")
+        self.tick()
+        self.service.configure(self.task_id, {"entry_tolerance_bps": 4})
+        self.close_service()
+        self.open_service()
+        self.tick()
+        self.tick()
+        self.market.ioc.assert_not_called()
+        task = self.service.detail(self.task_id)["task"]
+        self.assertEqual(task["config"]["entry_tolerance_bps"], 4)
+        self.assertEqual(task["signal"]["config"].get("entry_tolerance_bps", 0), 0)
+        self.assertEqual(task["status"], "waiting")
+
+    def test_tolerance_does_not_bypass_depth_or_loss_limits(self):
+        signal = self.service.tasks[self.task_id]["signal"]
+        signal["config"].update(entry_tolerance_bps=4, max_loss=1)
+        self.market.book.side_effect = lambda symbol: {
+            "T": self.now, "asks": [["100.04", "1"], ["100.05", "10"]]}
+        self.tick()
+        self.assertEqual(self.service.tasks[self.task_id]["status"], "waiting")
+        self.set_book("100.04")
+        self.tick()
+        self.market.ioc.assert_not_called()
+        self.assertIsNone(self.service.tasks[self.task_id]["signal"])
+        self.assertIn("单笔计划亏损", self.service.detail(self.task_id)["events"][0]["message"])
 
     def test_ambiguous_entry_is_persisted_and_then_protected_once(self):
         def interrupted_submit(*args):
@@ -547,8 +610,8 @@ class LiveExecutionTests(unittest.TestCase):
             "进场参考价：100.00",
             "实际成交均价：99.00",
             "成交数量：0.25 ETH",
-            "止损触发价：95.00",
-            "止盈触发价：105.00",
+            "止盈触发价：105.00 距离开仓 6.06% 预计盈利 1.50U",
+            "止损触发价：95.00 距离开仓 4.04% 预计亏损 1.00U",
             "保护单：🟡 待确认",
             "",
             "开仓保证金设置：100.00 USDT",

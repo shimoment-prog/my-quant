@@ -17,14 +17,8 @@
   const folderSave = document.getElementById('task-folder-save');
   const wecom = {
     dialog: document.getElementById('wecom-dialog'),
-    form: document.getElementById('wecom-form'),
-    input: document.getElementById('wecom-webhook'),
-    status: document.getElementById('wecom-config-status'),
-    info: document.getElementById('wecom-info'),
-    error: document.getElementById('wecom-error'),
+    forms: document.getElementById('wecom-forms'),
     close: document.getElementById('wecom-close'),
-    test: document.getElementById('wecom-test'),
-    save: document.getElementById('wecom-save'),
   };
   const STORAGE_KEY = 'paper-trading.selected-task';
   const COLLAPSED_FOLDERS_KEY = 'paper-trading.collapsed-folders';
@@ -91,6 +85,7 @@
   const finite = value => value !== null && value !== undefined && value !== '' && Number.isFinite(Number(value));
   const number = (value, digits = 2) => finite(value) ? Number(value).toLocaleString('en-US', {minimumFractionDigits: digits, maximumFractionDigits: digits}) : '—';
   const price = value => finite(value) ? Number(value).toLocaleString('en-US', {maximumFractionDigits: 8}) : '—';
+  const basisPoints = value => finite(value) ? `${price(value)} 基点（${price(Number(value) / 100)}%）` : '—';
   const signed = value => finite(value) ? `${Number(value) > 0 ? '+' : ''}${number(value)}` : '—';
   const pnlClass = value => finite(value) ? Number(value) > 0 ? 'positive' : Number(value) < 0 ? 'negative' : '' : '';
   const msDate = value => finite(value) && Number(value) > 0 ? new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'}).format(new Date(Number(value))) : '—';
@@ -218,7 +213,9 @@
     library.hidden = liveMode;
     library.setAttribute('aria-pressed', state.view === 'library' || state.view === 'editor');
     document.getElementById('paper-nav').setAttribute('aria-pressed', !liveMode);
-    document.getElementById('live-nav').setAttribute('aria-pressed', liveMode);
+    for (const button of document.querySelectorAll('.app-header [data-environment]')) {
+      button.setAttribute('aria-pressed', button.dataset.environment === environment);
+    }
     taskList.setAttribute('aria-label', taskLabel);
     if (searchInput.value !== search) searchInput.value = search;
     searchInput.placeholder = liveMode ? '搜索本环境任务、币种…' : '搜索任务、币种…';
@@ -615,7 +612,7 @@
       clearLiveChart();
     }
     state.view = view;
-    main.setAttribute('aria-label', view === 'live' ? '实盘交易工作区' : '模拟交易工作区');
+    if (view !== 'live') main.setAttribute('aria-label', '模拟交易工作区');
     document.getElementById('workspace-footer').textContent = view === 'live'
       ? '币安 U 本位永续 · 北京时间 UTC+8' : '公开行情 · 独立模拟资金 · 北京时间 UTC+8';
     state.taskRequest++;
@@ -629,16 +626,10 @@
   }
 
   function openLive(id = state.live.taskId) {
+    main.setAttribute('aria-label', `${liveEnvironment()}工作区`);
     if (state.view !== 'live') {
       leaveTaskView('live');
       main.innerHTML = `
-        <div class="row live-heading">
-          <h1>实盘交易</h1>
-          <nav id="live-env-nav" class="mode-switch" aria-label="实盘执行环境">
-            ${Object.entries(liveEnvironments).map(([environment, label]) =>
-              `<button class="button" type="button" data-action="live-environment" data-environment="${environment}" aria-pressed="false">${label}</button>`).join('')}
-          </nav>
-        </div>
         <section id="live-account"></section>
         <section id="live-task-detail" aria-label="实盘任务详情"></section>`;
     }
@@ -653,8 +644,9 @@
 
   function switchLiveEnvironment(environment, id) {
     if (!Object.hasOwn(liveEnvironments, environment)) return;
+    if (id) liveSessions[environment].showArchived = false;
     if (environment === state.liveEnvironment) {
-      if (id) openLive(id);
+      if (state.view !== 'live' || id !== undefined) openLive(id);
       return;
     }
     state.live.request++;
@@ -845,9 +837,6 @@
     const accountPane = document.getElementById('live-account');
     if (!accountPane || state.view !== 'live') return;
     renderSidebar();
-    for (const button of document.querySelectorAll('#live-env-nav button')) {
-      button.setAttribute('aria-pressed', button.dataset.environment === state.liveEnvironment);
-    }
     const live = state.live;
     const overview = live.overview;
     const errors = live.error ? `<p class="notice error gap-small" role="alert">${esc(live.error)}</p>` : '';
@@ -858,13 +847,39 @@
     const account = overview.account || {};
     const limits = overview.limits || {};
     const limitsReady = Number(limits.max_notional) > 0 && Number(limits.daily_loss) > 0;
-    const positionMode = {hedge: '双向持仓', one_way: '单向持仓'}[overview.position_mode] || '待核对';
+    const positionMode = livePositionModes[overview.position_mode] || '待核对';
+    const expectedMode = livePositionModes[limits.position_mode || 'follow'];
     let connection = '执行服务已启用';
     if (!overview.configured) connection = '等待服务端配置子账户凭据';
     else if (!overview.enabled) connection = '执行服务当前停用';
     else if (overview.paused) connection = '全账户暂停开仓';
     else if (overview.connected === false) connection = overview.message || '等待币安连接';
     const [apiStatus, apiTone] = connectionStatuses[connectionInfo()?.status] || [];
+    const streams = overview.market_streams;
+    const transport = overview.entry_transport;
+    const auto = transport?.mode === 'auto';
+    const transportState = {
+      off: '未连接', connecting: '连接中', reconnecting: '重连中', stale: '心跳过期',
+      slow: '心跳延迟偏高', ready: '就绪', auth_failed: '认证失败',
+    }[transport?.state];
+    const entryChannel = transport?.state === 'auth_failed' ? '暂停开仓 · 请重新验证 API' :
+      auto ? `自动 · 当前 ${transport.route} · 下单 WS ${transportState || '待核验'}` +
+        (Number.isFinite(transport.ping_ms) ? ` · 心跳往返 ${transport.ping_ms} ms` : '') : 'REST 长连接';
+    const accountStream = overview.account_stream;
+    const demoRestRoute = overview.environment === 'demo' && {
+      primary: '主接口 · demo-fapi.binance.com',
+      backup: '备用接口 · testnet.binancefuture.com',
+    }[overview.rest_route];
+    const accountStreamLabel = {
+      connected: 'WebSocket 已连接',
+      connecting: '连接中 · REST 核对中',
+      fallback: '正在重连 · 已切回 REST',
+    }[accountStream?.state];
+    const marketSummary = streams?.streams > 0
+      ? `实时行情 · WebSocket ${streams.fresh}/${streams.streams} 路 · ${streams.symbols} 个合约` +
+        (Number.isInteger(streams.verified_marks) ? ` · 逐秒标记价核验通过 ${streams.verified_marks}/${streams.symbols}` : '') +
+        (streams.fresh < streams.streams ? ' · 推送缺失时用 REST 核验' : '')
+      : '';
     const reconciliationTime = fullDate(overview.last_reconciled_ms);
     const hasReconciled = reconciliationTime !== '—';
     let reconciliationStatus = hasReconciled ? '' : '等待首次成功对账';
@@ -879,16 +894,22 @@
       reconciliationStatus = hasReconciled ? '正在更新' : '正在进行首次对账';
     }
     liveSetMarkup(accountPane, `
-      <div class="live-environment gap ${overview.environment === 'production' ? 'is-production' : ''}">
+      <div class="live-environment ${overview.environment === 'production' ? 'is-production' : ''}">
         <div>
-          <h2>${liveEnvironment()}</h2>
+          <h1>${liveEnvironment()}<span class="funds-label">${overview.environment === 'production' ? '真实资金' : '测试资金'}</span></h1>
           <p>${esc(connection)}${apiStatus ? ` · <span class="${apiTone}">${apiStatus}</span>` : ''}</p>
+          ${demoRestRoute ? `<p>REST · ${esc(demoRestRoute)}</p>` : ''}
+          ${transport ? `<p>开仓通道 · <span class="${transport.state === 'auth_failed' ? 'warning-text' : ''}">${esc(entryChannel)}</span></p>` : ''}
+          ${marketSummary ? `<p>${esc(marketSummary)}</p>` : ''}
+          ${accountStreamLabel ? `<p>账户推送 · <span class="${accountStream.state === 'fallback' ? 'warning-text' : ''}">${accountStreamLabel}</span>${accountStream.last_event_ms ? ` · 最近事件 ${msDate(accountStream.last_event_ms)}` : ''}</p>` : ''}
           <p>币安最近成功对账 · <time class="tabular">${reconciliationTime}</time>${reconciliationStatus ?
             ` · <span class="${reconciliationTone}">${reconciliationStatus}</span>` : ''}</p>
         </div>
         <div class="actions">
           ${liveButton('connection', '币安 API 设置')}
           ${liveButton('limits', '账户风控')}
+          ${transport ? liveButton(auto ? 'entry-rest' : 'entry-auto', auto ? '切回 REST 开仓' : '启用自动通道',
+            {disabled: overview.shutting_down || (!auto && (!overview.enabled || transport.state === 'auth_failed'))}) : ''}
           ${liveButton(overview.paused ? 'resume-all' : 'pause-all', overview.paused ? '恢复账户开仓' : '暂停账户开仓',
             {disabled: overview.paused && (!overview.enabled || !limitsReady), style: overview.paused ? '' : 'button-danger'})}
         </div>
@@ -898,9 +919,10 @@
         ${[['账户权益', account.equity], ['可用保证金', account.available], ['总敞口', account.notional],
            ['今日净盈亏', account.daily_pnl]].map(([label, value]) => `
           <div class="kpi"><span class="kpi-label">${label} · USDT</span>
-          <strong class="kpi-value ${label === '今日净盈亏' ? pnlClass(value) : ''}">${label === '今日净盈亏' ? signed(value) : number(value)}</strong></div>`).join('')}
+          <strong class="kpi-value ${label === '今日净盈亏' ? pnlClass(value) : ''}">${label === '今日净盈亏' ? signed(value) : number(value)}</strong>
+          ${label === '今日净盈亏' && account.daily_checked_ms ? `<small class="muted">流水核对 ${msDate(account.daily_checked_ms)}</small>` : ''}</div>`).join('')}
       </div>
-      <p class="subtitle">持仓模式 ${positionMode} · 账户总敞口上限 ${number(limits.max_notional)} USDT · 单日亏损上限 ${number(limits.daily_loss)} USDT</p>
+      <p class="subtitle">持仓模式 ${positionMode}${overview.supports_position_mode ? `（风控要求 · ${expectedMode}）` : ''} · 账户总敞口上限 ${number(limits.max_notional)} USDT · 单日亏损上限 ${number(limits.daily_loss)} USDT</p>
       ${overview.tasks?.length ? '' : '<p class="notice gap">在已验证的 1 小时双肯特纳 + DMI 模拟任务中选择「部署到实盘」。</p>'}`);
     const task = visibleLiveTasks(live).find(item => item.id === live.taskId);
     renderLiveTask(task, limitsReady);
@@ -970,6 +992,8 @@
         ${marginMode === 'ISOLATED' ? detailItem('自动追加保证金', config.auto_add_margin === true ? '开启' : '关闭') : ''}
         ${detailItem('每笔保证金 · USDT', number(config.margin))}
         ${detailItem('杠杆', finite(config.leverage) ? `${config.leverage} 倍` : '—')}
+        ${detailItem('开仓价格容忍度', basisPoints(config.entry_tolerance_bps ?? 0))}
+        ${detailItem('最大允许滑点', basisPoints(config.slippage_bps))}
         ${detailItem('单笔计划亏损上限 · USDT', number(config.max_loss))}
         ${detailItem('任务更新时间', fullDate(task.updated_ms))}
       </div>
@@ -977,7 +1001,7 @@
         <div class="row"><h3>当前持仓</h3><span class="${position.protected ? 'positive' : 'warning-text'}">${position.protected ? '止损已确认' : '待核对保护单'}</span></div>
         <div class="detail-grid">
           ${detailItem('方向', liveSide(position.side))}${detailItem('数量', price(position.quantity))}${detailItem('实际入场均价', price(position.entry_price))}
-          ${detailItem('标记价格', price(position.mark_price))}${detailItem('浮动盈亏 · USDT', signed(position.unrealized_pnl), pnlClass(position.unrealized_pnl))}
+          ${detailItem('标记价格', price(position.mark_price))}${detailItem(position.estimated ? '浮动盈亏估算 · USDT' : '浮动盈亏 · USDT', signed(position.unrealized_pnl), pnlClass(position.unrealized_pnl))}
           ${detailItem('预计强平价', price(position.liquidation_price))}${detailItem('止损', price(position.stop))}${detailItem('止盈', price(position.target))}
         </div>
       </div>` : ''}
@@ -986,6 +1010,8 @@
         <div class="detail-grid">
           ${detailItem('方向', liveSide(signal.side))}${detailItem('进场参考价', price(signal.reference))}
           ${detailItem('策略止损', price(signal.stop))}${detailItem('策略止盈', price(signal.target))}
+          ${detailItem('本信号开仓价格容忍度', basisPoints(signal.config?.entry_tolerance_bps ?? 0))}
+          ${detailItem('本信号最大允许滑点', basisPoints(signal.config?.slippage_bps))}
         </div>
       </div>` : ''}`);
     renderLiveTaskOperations(task, canRun, enabled);
@@ -993,7 +1019,7 @@
       liveSetMarkup(document.getElementById('live-trade-list'), '<p class="notice">正在读取该任务的成交与事件。</p>');
       return;
     }
-    renderLiveTrades(live.detail.trades);
+    renderLiveTrades(live.detail.trades, live.detail.events);
     renderLiveEvents(live.detail.events);
     renderLiveChart(live.detail);
   }
@@ -1045,17 +1071,57 @@
     return '—';
   }
 
-  function renderLiveTrades(trades = []) {
-    const rows = [...trades].reverse().map(trade => `<tr>
+  function liveTradeAmounts(trade) {
+    if (trade.status !== 'closed') return '<td>—</td>'.repeat(4);
+    const pending = '<td class="warning-text">待核算</td>';
+    function amount(value, {note = '', fee = false} = {}) {
+      if (!finite(value)) return pending;
+      const sign = !fee && Number(value) > 0 ? '+' : '';
+      const exact = sign + price(value);
+      const display = Number(value) && Math.abs(value) < 0.0001 ? exact : sign + number(value, 4);
+      const breakdown = fee ? `（开仓 ${price(trade.entry_fee)}，平仓 ${price(trade.exit_fee)}）` : '';
+      return `<td class="${fee ? '' : pnlClass(value)}" title="${esc(exact + ' USDT' + breakdown)}">${display}${note ? `<span class="table-subtext">${esc(note)}</span>` : ''}</td>`;
+    }
+
+    const feesKnown = (trade.fee_complete ?? (finite(trade.net_pnl) || trade.funding_unallocated)) &&
+      finite(trade.entry_fee) && finite(trade.exit_fee);
+    const fees = feesKnown ? Number(trade.entry_fee) + Number(trade.exit_fee) : null;
+    const fundingKnown = !trade.funding_unallocated && finite(trade.funding);
+    let net = pending;
+    if (feesKnown && fundingKnown) {
+      net = amount(trade.net_pnl);
+    } else if (feesKnown) {
+      // Older records saved both commissions but no subtotal. Never override an explicit null.
+      const legacy = trade.pnl_before_funding === undefined && trade.funding_unallocated && finite(trade.gross_pnl);
+      const subtotal = legacy ? Number(trade.gross_pnl) - fees : trade.pnl_before_funding;
+      net = amount(subtotal, {note: '扣费后 · 未含资金费'});
+    }
+    const funding = fundingKnown ? amount(trade.funding, {note: trade.funding_source === 'rate' ? '按费率核算' : ''}) : pending;
+    return amount(trade.gross_pnl) + amount(fees, {fee: true}) + funding + net;
+  }
+
+  function renderLiveTrades(trades = [], events = []) {
+    // A backfill can arrive while the previous execution service is still running.
+    const corrections = new Map(events.filter(e => e.type === 'pnl_reconciled')
+      .map(({data}) => [data.trade_id, data]));
+    const rows = [...trades].reverse().map(trade => {
+      const correction = corrections.get(trade.id);
+      if (trade.funding_unallocated && correction?.exit_time_ms === trade.exit_time_ms && correction?.amounts) {
+        trade = {...trade, ...correction.amounts};
+      }
+      return `<tr>
       <td>${liveSide(trade.side)}</td><td>${fullDate(trade.entry_time_ms)}</td>
       <td>${price(trade.entry_reference)}</td><td>${price(trade.entry_fill)}</td><td>${price(trade.quantity)}</td>
       <td>${price(trade.initial_stop ?? trade.stop)}</td><td>${price(trade.target)}</td>
       <td>${fullDate(trade.exit_time_ms)}</td><td>${price(trade.exit_fill)}</td>
-      <td class="${pnlClass(trade.net_pnl)}">${signed(trade.net_pnl)}${trade.status === 'closed' && trade.net_pnl == null && trade.funding_unallocated ? '<span class="table-subtext">资金费计入账户盈亏</span>' : ''}</td></tr>`).join('');
+      ${liveTradeAmounts(trade)}</tr>`;
+    }).join('');
     const content = rows ? `<div class="table-wrap gap-small"><table><thead><tr>
       <th>方向</th><th>开仓时间</th><th>参考价</th><th>开仓均价</th><th>数量</th><th>止损</th><th>止盈</th>
-      <th>平仓时间</th><th>平仓均价</th><th>净盈亏 · USDT</th>
-    </tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="notice gap-small">该任务暂无实际成交。</p>';
+      <th>平仓时间</th><th>平仓均价</th><th>毛盈亏</th><th>双边手续费</th><th>资金费</th><th>净盈亏</th>
+    </tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="form-note">金额单位为 USDT。净盈亏 = 毛盈亏 − 双边手续费 + 资金费。资金费为正表示收取，为负表示支付。</p>` :
+      '<p class="notice gap-small">该任务暂无实际成交。</p>';
     liveSetMarkup(document.getElementById('live-trade-list'), `<h3>交易明细</h3>${content}`);
   }
 
@@ -1084,11 +1150,40 @@
     ].filter(Boolean).join(' · ');
   }
 
+  function entryTimingSummary(data) {
+    const timing = data?.timing;
+    const close = data?.signal_time_ms;
+    if (!timing || !Number.isFinite(close)) return '';
+    const phases = [];
+    function elapsed(label, start, end) {
+      if (Number.isFinite(start) && Number.isFinite(end) && end >= start) {
+        const ms = end - start;
+        phases.push(`${label} ${ms >= 1000 ? (ms / 1000).toFixed(3) + ' 秒' : ms + ' ms'}`);
+      }
+    }
+    const risk = {REST: '现场核对', memory: '短时快照', income_mode: '重查余额'}[timing.risk_source];
+    elapsed(`收盘→信号 ${timing.candle_source || ''}`, close, timing.signal_ms);
+    elapsed('收盘→首次盘口', close, timing.first_book_ms);
+    elapsed('信号→本次尝试', timing.signal_ms, timing.attempt_ms);
+    elapsed(`本次→标记价核验 ${timing.mark_source || ''}`, timing.attempt_ms, timing.mark_checked_ms);
+    elapsed(`本次→盘口判断 ${timing.book_source || ''}`, timing.attempt_ms, timing.book_checked_ms);
+    elapsed(`本次→风控完成 ${risk || ''}`, timing.attempt_ms, timing.risk_checked_ms);
+    elapsed('风控→额度落库', timing.risk_checked_ms, timing.reserved_ms);
+    elapsed(`收盘→发单 ${timing.transport || ''}`, close, timing.submit_ms);
+    elapsed('发单→响应', timing.submit_ms, timing.response_ms);
+    elapsed('发单→查单确认', timing.submit_ms, timing.reconciled_ms);
+    elapsed('收盘→成交', close, timing.fill_ms);
+    if (Number.isFinite(data.deadline_ms)) {
+      phases.push(`数据时龄（账户 / 盘口 / 标记价） ${data.account_age_ms} / ${data.book_age_ms} / ${data.mark_age_ms} ms`);
+    }
+    return phases.join(' · ');
+  }
+
   function renderLiveEvents(events = []) {
     const rows = [...events].sort((a, b) => Number(b.time_ms) - Number(a.time_ms)).map(event => {
       const connection = event.type === 'connection' ? event.data : null;
       const badge = connection && liveConnectionBadges.get(connection.severity);
-      const summary = connection ? liveConnectionSummary(connection) : '';
+      const summary = connection ? liveConnectionSummary(connection) : entryTimingSummary(event.data);
       return `<article class="log-item"><time>${fullDate(event.time_ms)}</time>
         <span class="log-type">${badge || esc(event.type)}</span>
         <p>${esc(event.message)}${summary ? `<br><span class="muted">${esc(summary)}</span>` : ''}</p></article>`;
@@ -1225,16 +1320,18 @@
   }
 
   const liveMarginModes = {ISOLATED: '逐仓', CROSSED: '全仓'};
+  const livePositionModes = {follow: '跟随币安', one_way: '单向持仓', hedge: '双向持仓'};
   const liveFields = {
     margin: ['每笔保证金 · USDT', 'min="0.01" step="any"', ''],
     leverage: ['杠杆 · 倍', 'min="1" max="5" step="1"', '1–5'],
-    slippage_bps: ['最大允许滑点 · 基点', 'min="0" step="any"', '10 基点 = 0.10%'],
+    entry_tolerance_bps: ['开仓价格容忍度 · 基点', 'min="0" max="500" step="any"', '相对关键 K 收盘价，做多最多买贵、做空最多卖低的幅度。0 表示只接受原价或更优。'],
+    slippage_bps: ['最大允许滑点 · 基点', 'min="0" max="500" step="any"', '相对盘口最优报价。开仓限价须同时满足两项限制，基点不叠加。'],
     max_loss: ['单笔计划亏损上限 · USDT', 'min="0.01" step="any"', ''],
     signal_ttl_seconds: ['信号有效期 · 秒', 'min="1" max="86400" step="1"', '从关键 K 线确认起算，最长 24 小时'],
     max_notional: ['账户总敞口上限 · USDT', 'min="0.01" step="any"', '所有实盘任务共用'],
     daily_loss: ['账户单日亏损上限 · USDT', 'min="0.01" step="any"', '达到上限后暂停新开仓'],
   };
-  const liveTaskFields = ['margin_mode', 'auto_add_margin', 'margin', 'leverage', 'slippage_bps', 'max_loss', 'signal_ttl_seconds'];
+  const liveTaskFields = ['margin_mode', 'auto_add_margin', 'margin', 'leverage', 'entry_tolerance_bps', 'slippage_bps', 'max_loss', 'signal_ttl_seconds'];
 
   function openLiveConfig(kind, task = null) {
     if (liveDialog.open) return;
@@ -1243,6 +1340,10 @@
     const strategy = taskStrategy(source);
     const config = {kind, task, environment: state.liveEnvironment,
       fields: kind === 'limits' ? ['max_notional', 'daily_loss'] : liveTaskFields, busy: false};
+    if (kind === 'limits' && state.live.overview?.supports_position_mode) {
+      config.fields.push('position_mode');
+      config.originalMode = limits.position_mode || 'follow';
+    }
     state.liveConfig = config;
     document.getElementById('live-config-environment-field').hidden = kind !== 'deploy';
     liveConfigEnvironment.value = config.environment;
@@ -1251,12 +1352,18 @@
     }[kind];
     document.getElementById('live-config-summary').textContent = kind === 'limits' ? liveEnvironment() :
       `${task.name} · ${task.symbol} · ${task.interval}${strategy.id === KELTNER_DMI_STRATEGY && strategy.params ? ` · v${strategy.version} · ${codeRuleSummary(strategy)}` : ''}`;
-    const values = kind === 'limits' ? limits : kind === 'edit' ? task.config || {} : {};
+    const values = kind === 'limits' ? limits : {entry_tolerance_bps: 0, ...(kind === 'edit' ? task.config : {})};
     document.getElementById('live-config-fields').innerHTML = config.fields.map(name => {
+      if (name === 'position_mode') {
+        const actual = livePositionModes[state.live.overview?.position_mode] || '待核对';
+        return `<label class="field"><span>账户持仓模式</span><select name="position_mode" required>
+          ${selectedOptions(Object.entries(livePositionModes), config.originalMode)}</select>
+          <small>币安当前 · ${actual}。设置适用于本账户全部合约。</small></label>`;
+      }
       if (name === 'margin_mode') {
         return `<label class="field"><span>保证金模式</span><select name="margin_mode" required>
           ${selectedOptions(Object.entries(liveMarginModes), values.margin_mode ?? 'ISOLATED')}</select>
-          <small>需与币安该合约的设置一致</small></label>`;
+          <small id="live-margin-mode-hint">需与币安该合约的设置一致</small></label>`;
       }
       if (name === 'auto_add_margin') {
         return `<div class="field">
@@ -1278,6 +1385,10 @@
     const config = state.liveConfig;
     if (!config) return;
     const values = new FormData(liveForm);
+    const marginHint = document.getElementById('live-margin-mode-hint');
+    const env = config.kind === 'deploy' ? liveConfigEnvironment.value : config.environment;
+    if (marginHint) marginHint.textContent = env === 'demo' && state.live.overview?.supports_position_mode ?
+      '测试账户启动或恢复时，空仓且无挂单才会自动同步保证金模式与杠杆。' : '请先在币安调整为相同的保证金模式。';
     const autoAddMargin = liveForm.elements.namedItem('auto_add_margin');
     if (autoAddMargin) {
       const isolated = values.get('margin_mode') === 'ISOLATED';
@@ -1287,11 +1398,21 @@
         '需与币安设置一致。开启后币安可使用合约钱包的可用余额补充保证金。' : '自动追加保证金适用于逐仓。';
     }
     const amount = Number(values.get('margin')) * Number(values.get('leverage'));
-    const preview = amount > 0 ? `预计名义仓位 ${number(amount)} USDT。` : '';
+    let preview = amount > 0 ? `预计名义仓位 ${number(amount)} USDT。` : '';
+    const tolerance = values.get('entry_tolerance_bps');
+    if (finite(tolerance) && tolerance >= 0 && tolerance <= 500) {
+      preview += `开仓价格容忍度 ${basisPoints(tolerance)}。`;
+      if (amount > 0 && tolerance > 0) {
+        preview += `按此名义仓位估算，若按容忍边界成交，入场价差成本约 ${price(amount * Number(tolerance) / 10000)} USDT。`;
+      }
+    }
     const note = {
       deploy: '保存策略快照和实盘参数。创建后可在实盘面板核对账户和风控限额，再启动。',
-      edit: '保证金、杠杆和信号有效期从下一条信号开始应用。',
-      limits: '账户级限额适用于该子账户的所有实盘任务。',
+      edit: '新参数从下一条信号生效，等待中的信号和已有持仓沿用原设置。',
+      limits: values.get('position_mode') === 'follow' || !values.has('position_mode') ?
+        '保存限额不会切换币安持仓模式。跟随币安时沿用交易所当前设置。' :
+        env === 'demo' ? '切换前会检查整个测试账户。须无持仓、挂单和待开仓信号，确认后通过 API 修改并回读。' :
+          '正式子账户须先在币安手动切换。工作台只核验，实际持仓模式不符时拦截新开仓。',
     }[config.kind];
     document.getElementById('live-config-note').textContent = `${preview}${note}`;
   }
@@ -1302,6 +1423,7 @@
     if (!config || config.busy) return;
     const input = new FormData(liveForm);
     const body = Object.fromEntries(config.fields.map(name => {
+      if (name === 'position_mode') return [name, input.get(name)];
       if (name === 'margin_mode') return [name, input.get(name)];
       if (name === 'auto_add_margin') return [name, input.get('margin_mode') === 'ISOLATED' && input.has(name)];
       return [name, Number(input.get(name))];
@@ -1309,6 +1431,20 @@
     const errorNode = document.getElementById('live-config-error');
     const existing = config.kind === 'edit';
     const environment = config.kind === 'deploy' ? liveConfigEnvironment.value : config.environment;
+    if (body.position_mode) {
+      body.environment = environment;
+      const desired = body.position_mode;
+      const mismatch = state.live.overview?.position_mode && desired !== state.live.overview.position_mode;
+      if (desired === config.originalMode && (desired === 'follow' || !mismatch)) {
+        delete body.position_mode;
+        delete body.environment;
+      } else if (desired !== 'follow') {
+        const action = environment === 'demo' ? '如与当前模式不同，将通过 API 切换整个测试账户的持仓模式。' :
+          '只核验正式子账户的持仓模式，不修改币安设置。';
+        if (!window.confirm(`确认在${liveEnvironment(environment)}设置${livePositionModes[desired]}？${action}`)) return;
+        body.confirm_mode_change = true;
+      }
+    }
     const path = config.kind === 'limits' ? '/limits' : existing ?
       `/tasks/${encodeURIComponent(config.task.id)}` : '/tasks';
     if (config.kind === 'deploy') body.source_task_id = config.task.id;
@@ -1316,10 +1452,13 @@
     errorNode.hidden = true;
     for (const element of liveForm.elements) element.disabled = true;
     try {
-      if (config.kind === 'deploy') {
+      if (config.kind === 'deploy' || body.entry_tolerance_bps > 0) {
         const overview = await liveApi('', undefined, environment);
         if (overview.environment !== environment) {
           throw new Error('后台返回的执行环境与部署选择不符，请刷新或重启服务。');
+        }
+        if (body.entry_tolerance_bps > 0 && !overview.supports_entry_tolerance) {
+          throw new Error('当前后台尚未启用开仓价格容忍度，请重启工作台后再保存。');
         }
       }
       const result = await liveApi(path, {method: existing ? 'PATCH' : 'POST', body: JSON.stringify(body)}, environment);
@@ -1347,6 +1486,9 @@
     const liveTask = live.overview?.tasks?.find(task => task.id === id);
     if (id && !liveTask) return;
     const production = live.overview?.environment === 'production';
+    const mode = {'entry-rest': 'rest', 'entry-auto': 'auto'}[action];
+    if (mode && (id || !live.overview.entry_transport)) return;
+    if (mode === 'auto' && production && !window.confirm('为币安正式子账户启用自动开仓通道？后续真实开仓会优先使用健康的 WebSocket，发送前不可用则使用 REST。风控、止盈止损和在途委托保持原规则。')) return;
     if (action === 'start' && production && !window.confirm(`在币安正式环境启动「${liveTask?.name || id}」？启动后，符合条件的实时信号会提交真实委托。`)) return;
     if (action === 'resume' && id && production && !window.confirm(`恢复「${liveTask?.name || id}」的自动管理？对账成功后会按策略提交真实委托。`)) return;
     if (action === 'resume' && !id && production && !window.confirm('恢复币安正式环境的账户开仓？')) return;
@@ -1362,8 +1504,9 @@
     }[action];
     if (confirmation && !window.confirm(confirmation)) return;
     const deleting = action === 'delete';
-    const path = id ? `/tasks/${encodeURIComponent(id)}${deleting ? '' : `/${action}`}` : `/${action}`;
-    const options = deleting ? {method: 'DELETE'} : {method: 'POST', body: '{}'};
+    const path = mode ? '/entry-transport' : id ? `/tasks/${encodeURIComponent(id)}${deleting ? '' : `/${action}`}` : `/${action}`;
+    const options = deleting ? {method: 'DELETE'} : {method: 'POST',
+      body: mode ? JSON.stringify({mode, environment, confirm_production: production && mode === 'auto'}) : '{}'};
     const refresh = () => state.liveEnvironment === environment && loadLive(true);
     live.action = true;
     renderLive();
@@ -1375,6 +1518,8 @@
       }
       await refresh();
       notify({
+        'entry-rest': '后续开仓使用 REST，在途委托继续核对。',
+        'entry-auto': '自动通道已启用，下单 WebSocket 就绪后优先使用。',
         stop: '已请求停止，请查看任务状态。',
         close: '已请求平仓并停止，请查看币安对账结果。',
         delete: '草稿已删除。',
@@ -2017,80 +2162,120 @@
     renameInput.select();
   }
 
-  function wecomConfigured(environment) {
-    return environment ? liveSessions[environment].overview?.notifications?.wecom_configured === true : state.wecomConfigured;
+  function wecomForm(channel, title, description) {
+    const id = channel ? `wecom-${channel}` : 'wecom';
+    return `<form id="${id}-form" data-channel="${channel}" autocomplete="off">
+      <div class="row"><h3>${title}</h3><span id="${id}-config-status" role="status"></span></div>
+      ${description ? `<p class="form-note">${description}</p>` : ''}
+      <label class="field gap-small">
+        <span>群机器人 Webhook 地址</span>
+        <input id="${id}-webhook" name="webhook" type="password" aria-label="${title} Webhook 地址"
+          autocomplete="new-password" spellcheck="false" required>
+      </label>
+      <div class="actions gap-small">
+        <button id="${id}-test" data-test type="button" class="button">发送测试消息</button>
+        <button id="${id}-save" type="submit" class="button button-primary">保存地址</button>
+      </div>
+      <p class="wecom-result" role="status" hidden></p>
+    </form>`;
+  }
+
+  function wecomStatus(channel) {
+    const environment = state.wecomEnvironment;
+    if (!environment) return state.wecomConfigured ? 'configured' : 'unconfigured';
+    const overview = liveSessions[environment].overview;
+    if (!overview) return 'loading';
+    if (channel) return overview.notifications?.wecom_channels?.[channel] || 'unsupported';
+    return overview.notifications?.wecom_configured ? 'configured' : 'unconfigured';
   }
 
   function updateWecomDialog() {
-    const busy = Boolean(state.wecomOperation);
-    const environment = state.wecomEnvironment;
-    const configured = wecomConfigured(environment);
-    const available = !environment || Boolean(liveSessions[environment].overview);
-    wecom.status.textContent = !available ? '正在读取本环境的机器人配置。' : configured
-      ? '机器人地址已保存。粘贴新地址可替换。' : '尚未配置机器人地址。';
-    wecom.close.disabled = busy;
-    wecom.input.disabled = busy || !available;
-    wecom.save.disabled = busy || !available;
-    wecom.test.disabled = busy || !configured;
-    wecom.save.textContent = state.wecomOperation === 'save' ? '正在保存…' : '保存地址';
-    wecom.test.textContent = state.wecomOperation === 'test' ? '正在发送…' : '发送测试消息';
+    const busy = state.wecomOperation;
+    wecom.close.disabled = Boolean(busy);
+    for (const form of wecom.forms.querySelectorAll('form')) {
+      const status = wecomStatus(form.dataset.channel);
+      const available = status !== 'loading' && status !== 'unsupported';
+      const configured = status === 'legacy' || status === 'configured';
+      const badge = form.querySelector('.row span');
+      badge.className = `wecom-status ${configured ? 'positive' : 'warning-text'}`;
+      badge.textContent = {legacy: '沿用原机器人', configured: '已配置', unconfigured: '未配置',
+        loading: '读取中…', unsupported: '请重启工作台以启用分组'}[status];
+      const input = form.elements.webhook;
+      const save = form.querySelector('[type="submit"]');
+      const test = form.querySelector('[data-test]');
+      input.placeholder = configured ? '粘贴新地址可替换' : '粘贴机器人 Webhook 地址';
+      input.disabled = save.disabled = Boolean(busy) || !available;
+      test.disabled = Boolean(busy) || !configured || Boolean(input.value.trim());
+      save.textContent = busy?.form === form && busy.saving ? '正在保存…' : '保存地址';
+      test.textContent = busy?.form === form && !busy.saving ? '正在发送…' : '发送测试消息';
+    }
   }
 
   function openWecomSettings() {
     if (wecom.dialog.open) return;
     state.wecomEnvironment = state.view === 'live' ? state.liveEnvironment : null;
+    const split = state.wecomEnvironment === 'production';
     document.getElementById('wecom-heading').textContent =
-      `${state.wecomEnvironment ? liveEnvironments[state.wecomEnvironment] : '模拟交易'} · 企微机器人`;
-    wecom.input.value = '';
-    wecom.error.hidden = wecom.info.hidden = true;
+      `${state.wecomEnvironment ? liveEnvironment(state.wecomEnvironment) : '模拟交易'} · 企微机器人`;
+    wecom.dialog.classList.toggle('is-split', split);
+    wecom.forms.innerHTML = split
+      ? wecomForm('trades', '开仓与平仓通知', '开仓成交、保护单确认、平仓成交。') +
+        wecomForm('alerts', '其他通知与告警', '拒单、保护单异常、剩余仓位、连接异常与恢复等。')
+      : wecomForm('', '群机器人', '');
     updateWecomDialog();
     wecom.dialog.showModal();
-    wecom.input.focus();
+    wecom.forms.querySelector('input')?.focus();
   }
 
-  async function submitWecom(operation) {
+  async function submitWecom(form, saving) {
     const environment = state.wecomEnvironment;
-    if (state.wecomOperation || (operation === 'test' && !wecomConfigured(environment))) return;
-    const saving = operation === 'save';
-    const webhook = saving ? wecom.input.value.trim() : '';
+    const channel = form.dataset.channel;
+    const input = form.elements.webhook;
+    const feedback = form.querySelector('.wecom-result');
+    const webhook = input.value.trim();
+    if (state.wecomOperation || input.disabled || (!saving && form.querySelector('[data-test]').disabled)) return;
     if (saving && !webhook) {
-      wecom.error.textContent = '请输入企微群机器人的 Webhook 地址。';
-      wecom.error.hidden = false;
-      wecom.input.focus();
+      input.value = '';
+      input.reportValidity();
       return;
     }
-    state.wecomOperation = operation;
-    wecom.error.hidden = wecom.info.hidden = true;
+    state.wecomOperation = {form, saving};
+    feedback.hidden = true;
     updateWecomDialog();
     try {
       const path = saving ? '/notifications/wecom' : '/notifications/wecom/test';
-      const options = {method: 'POST', body: JSON.stringify(saving ? {webhook} : {})};
+      const payload = channel ? {channel} : {};
+      if (saving) payload.webhook = webhook;
+      const options = {method: 'POST', body: JSON.stringify(payload)};
       const result = await (environment ? liveApi(path, options, environment) : api(`/api${path}`, options));
       if (saving) {
-        if (result.wecom_configured !== true) throw new Error('Robot not configured');
+        if (result.wecom_configured !== true || (channel && result.wecom_channels?.[channel] !== 'configured')) {
+          throw new Error('Robot not configured');
+        }
         if (environment) {
           const live = liveSessions[environment];
           live.request++;
           live.loading = false;
-          live.overview.notifications = {...live.overview.notifications, wecom_configured: true};
+          live.overview.notifications = {...live.overview.notifications, ...result};
           if (state.liveEnvironment === environment) loadLive(true);
         } else {
           state.wecomRevision++;
           state.wecomConfigured = true;
           if (state.view === 'task' && state.detail) renderTab();
         }
-        wecom.input.value = '';
-        wecom.info.textContent = '机器人地址已保存。';
+        input.value = '';
+        feedback.textContent = '机器人地址已保存。';
       } else {
         if (result.sent !== true) throw new Error('Test not sent');
-        wecom.info.textContent = '测试消息已发送。';
+        feedback.textContent = '测试消息已发送。';
       }
-      wecom.info.hidden = false;
+      feedback.className = 'wecom-result positive';
     } catch {
-      wecom.error.textContent = saving ? '保存失败，请检查机器人 Webhook 地址后重试。' :
+      feedback.className = 'wecom-result form-error';
+      feedback.textContent = saving ? '保存失败，请检查机器人 Webhook 地址后重试。' :
         '测试消息发送失败，请检查机器人地址和群机器人状态。';
-      wecom.error.hidden = false;
     } finally {
+      feedback.hidden = false;
       state.wecomOperation = null;
       updateWecomDialog();
     }
@@ -2127,10 +2312,20 @@
     }
   }
 
-  wecom.form.addEventListener('submit', event => { event.preventDefault(); submitWecom('save'); });
-  wecom.test.addEventListener('click', () => submitWecom('test'));
+  wecom.forms.addEventListener('submit', event => {
+    event.preventDefault();
+    submitWecom(event.target, true);
+  });
+  wecom.forms.addEventListener('click', event => {
+    const button = event.target.closest('[data-test]');
+    if (button) submitWecom(button.form, false);
+  });
+  wecom.forms.addEventListener('input', event => {
+    event.target.form.querySelector('.wecom-result').hidden = true;
+    updateWecomDialog();
+  });
   wecom.close.addEventListener('click', () => wecom.dialog.close());
-  wecom.dialog.addEventListener('close', () => { wecom.input.value = ''; });
+  wecom.dialog.addEventListener('close', () => { wecom.forms.replaceChildren(); });
   wecom.dialog.addEventListener('cancel', event => {
     if (state.wecomOperation) event.preventDefault();
   });
@@ -2385,7 +2580,6 @@
         break;
       case 'rename-task': openTaskRename(); break;
       case 'wecom-settings': openWecomSettings(); break;
-      case 'live-open': if (state.view !== 'live') openLive(); break;
       case 'paper-open': {
         if (state.view !== 'live') break;
         const taskId = state.tasks.find(task => task.id === state.taskId)?.id || state.tasks[0]?.id;
@@ -2407,6 +2601,8 @@
         break;
       }
       case 'live-limits': openLiveConfig('limits'); break;
+      case 'live-entry-rest': submitLiveAction('entry-rest'); break;
+      case 'live-entry-auto': submitLiveAction('entry-auto'); break;
       case 'live-connection': openLiveConnection(); break;
       case 'live-config-cancel': if (!state.liveConfig?.busy) liveDialog.close(); break;
       case 'live-start':
