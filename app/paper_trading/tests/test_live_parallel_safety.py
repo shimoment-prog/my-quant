@@ -223,9 +223,9 @@ class ParallelLiveSafetyTests(unittest.TestCase):
         identifier = self.add_task()
         self.market.query_algo.return_value = None
 
-        def protect(symbol, side, quantity, trigger, kind, client_id):
+        def protect(symbol, side, quantity, trigger, kind, client_id, *, working_type):
             return {"clientAlgoId": client_id, "algoStatus": "NEW", "side": side, "orderType": kind,
-                    "workingType": "MARK_PRICE", "closePosition": True, "triggerPrice": str(trigger)}
+                    "workingType": working_type, "closePosition": True, "triggerPrice": str(trigger)}
 
         self.market.protect.side_effect = protect
         partial = {"status": "EXPIRED", "executedQty": "0.25", "avgPrice": "99",

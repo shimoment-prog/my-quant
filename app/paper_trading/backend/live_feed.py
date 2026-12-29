@@ -2,11 +2,13 @@
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
+import logging
 import threading
 import time
 from urllib.parse import quote
 
 from .live_socket import PublicSocket
+from . import live_reads
 from .live_mark_window import MARK_STEP_MS, OPEN_MARK_WAIT_MS, MarkWindow
 from .market import INTERVAL_MS, _decimal, _integer, _symbol, map_message
 
@@ -104,7 +106,7 @@ def _parse(key, data, now):
         raise ValueError("K 线订阅不匹配")
     event, candle = map_message(data, now)
     if event == "partial":
-        return (stamp,), None
+        return (stamp,), candle
     closed = candle["close_time_ms"] + 1
     if not closed <= now <= closed + CLOSE_MS or stamp < closed - 1:
         raise ValueError("收盘时间无效")
@@ -114,8 +116,9 @@ def _parse(key, data, now):
 class LiveFeed:
     """Latest valid snapshots only. Callbacks never touch tasks, SQLite or trading APIs."""
 
-    def __init__(self, environment, clock, wake, socket_factory=PublicSocket):
+    def __init__(self, environment, clock, wake, socket_factory=PublicSocket, *, production_market=None):
         self.origin = ORIGINS[environment]
+        self.production_market = production_market if environment == "production" else None
         self.clock = clock
         self.wake = wake
         self._factory = socket_factory
@@ -216,7 +219,16 @@ class LiveFeed:
         with self._lock:
             if token not in self._connections:
                 return False
-            if value is None:
+            if key[1] in INTERVAL_MS:
+                partial_bar = not payload["data"]["k"]["x"]
+                if self.production_market is not None:
+                    try:
+                        self.production_market.live_frame(key, "partial" if partial_bar else "bar", value)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Paper preview unavailable")
+            else:
+                partial_bar = False
+            if partial_bar:
                 # A partial candle is a heartbeat, never a trade signal.
                 self._seen[key] = now
                 return True
@@ -347,7 +359,9 @@ class LiveFeed:
     def candles(self, symbol, interval, last, expected, request):
         """Prefer a contiguous push. A slow REST fallback never blocks a live close."""
         if expected - last != INTERVAL_MS[interval]:
-            return request().result()
+            rest = request()
+            live_reads.wait_reads([rest])
+            return rest.result()
         key = symbol, interval
         with self._changed:
             now = self.clock()
@@ -364,13 +378,17 @@ class LiveFeed:
             with self._changed:
                 self._changed.notify_all()
         rest.add_done_callback(notify)
+        end = time.monotonic() + live_reads.READ_SECONDS
         with self._changed:
             self._changed.wait_for(lambda: rest.done() or self._stopped
-                                   or self.bar(symbol, interval, last, expected) is not None)
+                                   or self.bar(symbol, interval, last, expected) is not None,
+                                   timeout=live_reads.remaining(rest, end))
             bar = self.bar(symbol, interval, last, expected)
             if bar:
                 rest.cancel()
                 return [bar]
+        if not rest.done():
+            raise live_reads.ReadTimeout("klines")
         return rest.result()
 
     def acknowledge(self, checkpoints):

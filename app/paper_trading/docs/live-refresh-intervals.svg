@@ -14,7 +14,7 @@
   </style>
   <rect x="1" y="1" width="958" height="438" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
   <text class="head" x="28" y="40">每个任务多久核对一次仓位和委托？</text>
-  <text x="28" y="72" class="small">开仓前独立核对风险。下图只展示定期巡检，条形越短，核对越频繁。</text>
+  <text x="28" y="72" class="small">图示为基准间隔。使用率达 65% 或 85% 时，空仓巡检间隔依次调为基准的 2 倍或 4 倍。</text>
   <rect x="576" y="25" width="16" height="16" rx="3" fill="#2b61b6"/>
   <text x="602" y="40">账户推送在线</text>
   <rect x="762" y="25" width="16" height="16" rx="3" fill="#007c70"/>
@@ -39,7 +39,7 @@
   <path d="M27 190H932M27 295H932" stroke="#e1e8ef"/>
   <g transform="translate(0 108)">
     <text x="28" y="25" class="label">空仓</text>
-    <text x="28" y="53" class="small">普通巡检在后台执行</text>
+    <text x="28" y="53" class="small">仅普通巡检降频</text>
     <rect x="260" width="600" height="22" y="0" rx="3" fill="#2b61b6"/>
     <text x="872" y="18" class="label blue">60 秒</text>
     <rect x="260" width="300" height="22" y="34" rx="3" fill="#007c70"/>

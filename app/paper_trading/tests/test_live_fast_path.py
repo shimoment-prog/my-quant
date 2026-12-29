@@ -161,7 +161,7 @@ class FastPathTests(unittest.TestCase):
         self.market.query_algo.return_value = None
         def protect(symbol, side, quantity, trigger, kind, identifier, **kwargs):
             return {"clientAlgoId": identifier, "algoStatus": "NEW", "side": side, "orderType": kind,
-                    "positionSide": kwargs["position_side"], "workingType": "MARK_PRICE",
+                    "positionSide": kwargs["position_side"], "workingType": kwargs["working_type"],
                     "closePosition": True, "triggerPrice": str(trigger)}
         self.market.protect.side_effect = protect
         return client, stream
@@ -181,6 +181,8 @@ class FastPathTests(unittest.TestCase):
         client._opener.open.assert_not_called()
         stream._socket.send.assert_called_once()
         self.assertTrue(self.task["trade"]["protection_pair_active"])
+        self.assertEqual([call.kwargs["working_type"] for call in self.market.protect.call_args_list],
+                         ["MARK_PRICE", "CONTRACT_PRICE"])
         self.assertEqual([call.args[4] for call in self.market.protect.call_args_list],
                          ["STOP_MARKET", "TAKE_PROFIT_MARKET"])
         events = self.live.detail(self.case.identifier)["events"]

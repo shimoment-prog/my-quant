@@ -20,10 +20,12 @@ if __package__:
     from .backend.engine import INTERVAL_MS
     from .backend.service import DEFAULT_ACCOUNT, Manager
     from .backend.storage import Store
+    from .backend.request_limits import bind_cooldowns
 else:
     from backend.engine import INTERVAL_MS
     from backend.service import DEFAULT_ACCOUNT, Manager
     from backend.storage import Store
+    from backend.request_limits import bind_cooldowns
 
 ROOT = Path(__file__).resolve().parent
 REPOSITORY = ROOT.parents[1]
@@ -331,8 +333,10 @@ def main():
 
     if __package__:
         from .backend.live import LiveService, SHUTDOWN_TIMEOUT_SECONDS
+        from .backend.production_market import ProductionMarket, SharedFeed
     else:
         from backend.live import LiveService, SHUTDOWN_TIMEOUT_SECONDS
+        from backend.production_market import ProductionMarket, SharedFeed
 
     with ExitStack() as resources:
         lock_file = resources.enter_context((args.runtime / "server.lock").open("a+"))
@@ -340,9 +344,12 @@ def main():
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error("此runtime目录已有后台运行，请使用原服务或指定另一runtime目录")
+        bind_cooldowns(args.runtime)
         store = Store(args.runtime / "paper.sqlite3")
         resources.callback(store.close)
-        manager = Manager(store)
+        production_market = ProductionMarket()
+        resources.callback(production_market.close)
+        manager = Manager(store, client=production_market, feed_factory=SharedFeed, online=False)
         resources.callback(manager.shutdown)
         live_services = []
         shutdown_deadline = None
@@ -360,10 +367,11 @@ def main():
                 os._exit(0)
 
         resources.callback(close_live_services)
-        live_service = LiveService(args.runtime, manager)
+        live_service = LiveService(args.runtime, manager, production_market=production_market)
         live_services.append(live_service)
         alternate_environment = "production" if live_service.environment == "demo" else "demo"
-        alternate_service = LiveService(args.runtime, manager, environment=alternate_environment)
+        alternate_service = LiveService(args.runtime, manager, environment=alternate_environment,
+                                        production_market=production_market)
         live_services.append(alternate_service)
         httpd = resources.enter_context(
             ThreadingHTTPServer(("127.0.0.1", args.port),
@@ -389,6 +397,7 @@ def main():
         signal.signal(signal.SIGINT, stop)
         live_service.start()
         alternate_service.start()
+        manager.start()
         print("交易工作台：http://127.0.0.1:%d" % args.port, flush=True)
         print("数据目录：%s" % args.runtime.resolve(), flush=True)
         httpd.serve_forever(poll_interval=.5)

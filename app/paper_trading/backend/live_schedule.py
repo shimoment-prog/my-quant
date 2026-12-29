@@ -94,7 +94,7 @@ def urgent(task):
                     and not trade.get("protection_pair_active")))
 
 
-def period(task, streaming=False):
+def period(task, streaming=False, factor=1):
     if urgent(task):
         return URGENT_MS
     if task.get("trade") or task.get("position"):
@@ -102,7 +102,7 @@ def period(task, streaming=False):
                 and (task.get("trade") or {}).get("protection_pair_active")):
             return STREAM_POSITION_MS
         return POSITION_MS
-    return STREAM_FLAT_MS if streaming else FLAT_MS
+    return factor * (STREAM_FLAT_MS if streaming else FLAT_MS)
 
 
 class RefreshSchedule:
@@ -114,6 +114,7 @@ class RefreshSchedule:
         self.prepared = {}
         self.revision = 0
         self.streaming = False
+        self.factor = 1
         self.follow_up = {}
         self.flat_checks = {}
         self.background = None
@@ -123,8 +124,8 @@ class RefreshSchedule:
 
     def balance_period(self, exposed):
         if self.streaming:
-            return STREAM_POSITION_MS if exposed else STREAM_FLAT_MS
-        return POSITION_MS if exposed else FLAT_MS
+            return STREAM_POSITION_MS if exposed else STREAM_FLAT_MS * self.factor
+        return POSITION_MS if exposed else FLAT_MS * self.factor
 
     def invalidate(self):
         self.revision += 1
@@ -170,7 +171,7 @@ class RefreshSchedule:
     def preclose(self, jobs, now):
         refresh = False
         for job in jobs:
-            if job["control"] != "running":
+            if job["control"] != "running" or job.get("trade") or job.get("order"):
                 continue
             close = next_close(job, now)
             if close - now <= PREPARE_MS and self.prepared.get(job["interval"]) != close:
@@ -179,7 +180,7 @@ class RefreshSchedule:
         return refresh
 
     def audit_due(self, task, now):
-        return due(self.audited.get(task["id"]), now, period(task, self.streaming))
+        return due(self.audited.get(task["id"]), now, period(task, self.streaming, self.factor))
 
     def changed(self, task, now, symbols):
         # A push can beat the REST replica. Recheck the affected position once
@@ -216,13 +217,13 @@ class RefreshSchedule:
         for task in jobs:
             stamp = self.audited.get(task["id"])
             if stamp is not None:
-                targets.append(stamp + period(task, self.streaming))
+                targets.append(stamp + period(task, self.streaming, self.factor))
             if task["id"] in self.follow_up:
                 targets.append(self.follow_up[task["id"]])
         if self.balance_ms is not None:
             targets.append(self.balance_ms + self.balance_period(exposed))
         if self.income_ms is not None:
-            targets.append(self.income_ms + INCOME_MS)
+            targets.append(self.income_ms + INCOME_MS * self.factor)
         # Never spin while an API is down or a read took longer than its period.
         return max(0.5, (min(targets, default=now + POLL_MS) - now) / 1000)
 

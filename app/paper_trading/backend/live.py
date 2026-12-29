@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -18,13 +19,18 @@ from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, DecimalException
 from pathlib import Path
 
-from .binance_execution import BinanceExecution, ExchangeError, ExchangeRequestCancelled
+from . import request_limits
+from .binance_execution import (
+    BinanceExecution, ExchangeError, ExchangeRequestCancelled, STOP_WORKING_TYPE, TARGET_WORKING_TYPE,
+    supports_execution,
+)
 from .engine import INTERVAL_MS, KELTNER_STRATEGY_ID
 from .live_accounting import apply_reconciliations, close_amounts, trade_fills
 from .live_feed import BOOK_MS, MARK_MS, MAX_ENTRY_TOLERANCE_BPS, LiveFeed, entry_boundary
 from .live_user_feed import UserFeed
 from .live_marks import MARK_CURSOR_KEY, MINUTE_MS, checked_marks, mark_cursor
 from .live_recovery import RecoveryReads
+from .live_reads import ReadPool, ReadTimeout, overdue, wait_reads
 from .live_schedule import (
     AccountReads, ClosePreparation, RefreshSchedule, INCOME_MS, MODE_MS,
     POLL_MS, RISK_TTL_MS, URGENT_MS, due, next_delay, urgent,
@@ -63,6 +69,7 @@ TRADE_NOTICES = {"entry_filled", "protection_confirmed", "closed"}
 WECOM_CHANNELS = {"trades": "开仓与平仓通知", "alerts": "其他通知与告警"}
 SHUTDOWN_TIMEOUT_SECONDS = 15
 SHUTDOWN_DRAIN_SECONDS = 8
+STALL_SECONDS = 30
 
 
 class ControlChanged(Exception):
@@ -107,10 +114,21 @@ def margin_settings(config):
     return mode, config.get("auto_add_margin", False) if mode == "ISOLATED" else False
 
 
+def target_working_type(record):
+    # Prior versions submitted both legs against mark price. Never reinterpret
+    # an existing trade or a saved IOC reservation using today's entry policy.
+    return record.get("target_working_type", "MARK_PRICE")
+
+
+def protection_working_type(trade, kind):
+    return STOP_WORKING_TYPE if kind == "STOP_MARKET" else target_working_type(trade)
+
+
 def opening_notice_details(trade):
     fields = ("side", "quantity", "entry_reference", "entry_fill", "stop", "target", "leverage", "entry_time_ms")
     return {
         "trade_id": trade["id"],
+        "target_working_type": target_working_type(trade),
         **{field: trade[field] for field in fields},
         "exact_quantity": trade.get("exact_quantity", trade["quantity"]),
         "margin": trade.get("margin"),
@@ -140,7 +158,8 @@ def entry_config(payload, saved=None):
 
 
 class LiveService:
-    def __init__(self, runtime, paper_service, *, environment=None, exchange=None, clock=now_ms, vault=None):
+    def __init__(self, runtime, paper_service, *, environment=None, exchange=None, clock=now_ms, vault=None,
+                 production_market=None):
         self.paper = paper_service
         self.clock = clock
         startup_environment = os.getenv("QUANT_LIVE_ENV", "demo")
@@ -170,15 +189,17 @@ class LiveService:
         self._preparation = ClosePreparation()
         self._refresh = RefreshSchedule()
         # No worker in the read pool ever waits on another read or touches SQLite.
-        self._reads = ThreadPoolExecutor(MAX_READS, thread_name_prefix=self.environment + "-read")
-        self._hot_reads = ThreadPoolExecutor(MAX_READS, thread_name_prefix=self.environment + "-entry")
+        self._reads = ReadPool(MAX_READS, thread_name_prefix=self.environment + "-read")
+        self._hot_reads = ReadPool(MAX_READS, thread_name_prefix=self.environment + "-entry")
+        self._order_reads = ReadPool(MAX_ENTRIES, thread_name_prefix=self.environment + "-order-read")
         self._symbols = ThreadPoolExecutor(MAX_READS, thread_name_prefix=self.environment + "-symbol")
         self._warmers = ThreadPoolExecutor(2, thread_name_prefix=self.environment + "-prepare")
-        self._checks = ThreadPoolExecutor(2, thread_name_prefix=self.environment + "-mark-check")
+        self._checks = ReadPool(2, thread_name_prefix=self.environment + "-mark-check")
         self.draining = threading.Event()
         self._wake = threading.Event()
         self._recovery = RecoveryReads(self._wake)
-        self.feed = LiveFeed(self.environment, self.clock, self._wake)
+        self.production_market = production_market if self.environment == "production" else None
+        self.feed = LiveFeed(self.environment, self.clock, self._wake, production_market=self.production_market)
         self.user_feed = UserFeed(self.environment, self.clock, self._wake)
         # An injected exchange (offline replay, tests) must never open real streams.
         self._subscribe = exchange is None
@@ -193,10 +214,17 @@ class LiveService:
         self.last_open_order_margin = None
         self.connection_failed_since_ms = None
         self.connection_alert_level = None
+        self._budget = request_limits.DEMO if self.environment == "demo" else request_limits.PRODUCTION
+        self._limit_generation = 0
+        self._retry_at = 0
+        self._failures = 0
         self.hedge_mode = None
         self.position_mode_checked_ms = None
         self.account_positions = {}
         self.heartbeat_ms = None
+        self._last_progress = None
+        self._supervisor = None
+        self._stalled = threading.Event()
         self.series = {}
         self.wecom_webhook_path = runtime / f"wecom-webhook-{self.environment}"
         self.wecom_webhook = self._load_webhook(self.wecom_webhook_path)
@@ -217,6 +245,10 @@ class LiveService:
             PRAGMA synchronous=FULL;
             PRAGMA foreign_keys=ON;
             CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS job_charts (
+                task_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                last_close_ms INTEGER NOT NULL, bars TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS task_folders (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE UNIQUE
             );
@@ -232,8 +264,15 @@ class LiveService:
                 retry_ms INTEGER DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS events_task ON events (task_id, id);
+            CREATE INDEX IF NOT EXISTS events_pending ON events (id) WHERE delivery='pending';
         """)
-        self.tasks = {row["id"]: json.loads(row["body"]) for row in self.db.execute("SELECT * FROM jobs")}
+        self.tasks = {}
+        self._saved_charts = {}
+        for row in self.db.execute("SELECT * FROM jobs"):
+            task = json.loads(row["body"])
+            if self._load_chart(self.db, task):
+                self._saved_charts[row["id"]] = task["checkpoint"]["bars"]
+            self.tasks[row["id"]] = task
         # An interrupted outage still needs its escalation or recovery after restart.
         latest = self.db.execute("SELECT data FROM events WHERE type='connection' ORDER BY id DESC LIMIT 1").fetchone()
         if latest:
@@ -265,6 +304,8 @@ class LiveService:
 
     def _execution_client(self, credentials, environment):
         client = BinanceExecution(*credentials, environment, stop_event=self.closed, entry_stop_event=self.draining)
+        if environment == "production":
+            client.production_market = self.production_market
         # Only reuse a binding from this environment's own execution database.
         if (self.environment == environment == "demo"
                 and self.settings.get("credential_id") == self._marker(credentials[0])):
@@ -278,10 +319,72 @@ class LiveService:
 
     def _start_workers(self):
         if self.started and self.enabled and self.worker is None and not self.draining.is_set():
-            self.worker = threading.Thread(target=self._run, name="binance-execution", daemon=True)
+            self._share_sources(t for t in self.tasks.values() if t["control"] not in INACTIVE_TASKS)
+            self._last_progress = time.monotonic()
+            self.worker = threading.Thread(target=self._run, name=self.environment + "-execution", daemon=True)
             self.worker.start()
+            self._supervisor = threading.Thread(target=self._supervise, name=self.environment + "-supervisor",
+                                                daemon=True)
+            self._supervisor.start()
             self.notifier = threading.Thread(target=self._deliver, name="execution-wecom", daemon=True)
             self.notifier.start()
+
+    def _share_sources(self, jobs):
+        if self.production_market is None:
+            return
+        try:
+            sources = {}
+            for task in jobs:
+                key = task["symbol"], task["interval"]
+                if task["control"] in FINISHING_TASKS or task["control"] == "blocked":
+                    sources.setdefault(key, None)
+                    continue
+                # An interrupted SQLite transaction may leave an unsaved
+                # checkpoint on the task. Only publish committed rows.
+                bars = self._saved_charts.get(task["id"]) or []
+                previous = sources.get(key)
+                if not previous or (bars and bars[-1]["open_time_ms"] > previous[-1]["open_time_ms"]):
+                    sources[key] = bars
+            self.production_market.follow(sources)
+        except Exception:
+            LOGGER.exception("Cannot update public candle subscriptions for paper consumers")
+
+    def _execution_health(self):
+        last = self._last_progress
+        age = max(0, time.monotonic() - last) if last is not None else 0
+        return {"stalled": self._stalled.is_set() or age >= STALL_SECONDS, "age_seconds": int(age)}
+
+    def _log_stall(self):
+        # Only capture function names and line numbers from our own execution threads.
+        # Never include request contents, arguments, source lines or local variables.
+        stacks = {}
+        frames = sys._current_frames()
+        for worker in threading.enumerate():
+            if worker is self._supervisor or not worker.name.startswith(self.environment + "-"):
+                continue
+            frame = frames.get(worker.ident)
+            chain = []
+            while frame:
+                code = frame.f_code
+                if os.path.basename(code.co_filename).startswith(("live", "binance_execution", "market")):
+                    chain.append(f"{code.co_name}:{frame.f_lineno}")
+                frame = frame.f_back
+            if chain:
+                stacks[worker.name] = chain
+        LOGGER.error("%s live execution stalled, active calls %s", self.environment, stacks)
+
+    def _supervise(self):
+        # Independent from the trading lock. Never advance the execution heartbeat here.
+        while not self.draining.wait(1):
+            try:
+                if self._execution_health()["stalled"] and not self._stalled.is_set():
+                    self._stalled.set()
+                    self._log_stall()
+                client = self.exchange
+                if self._subscribe and client is not None and not self._budget.snapshot()["cooldown_until_ms"]:
+                    self.feed.validate_windows(self._checks, client)
+            except Exception:
+                LOGGER.exception("%s live supervision failed", self.environment)
 
     def heartbeat(self):
         return {"heartbeat_ms": self.heartbeat_ms, "configured": self.enabled, "environment": self.environment}
@@ -297,7 +400,7 @@ class LiveService:
         self.begin_shutdown()
         deadline = time.monotonic() + SHUTDOWN_TIMEOUT_SECONDS if deadline is None else deadline
         drain_until = deadline - (SHUTDOWN_TIMEOUT_SECONDS - SHUTDOWN_DRAIN_SECONDS)
-        workers = tuple(worker for worker in (self.worker, self.notifier) if worker)
+        workers = tuple(worker for worker in (self.worker, self._supervisor, self.notifier) if worker)
         for worker in workers:
             worker.join(max(0, drain_until - time.monotonic()))
         self.closed.set()
@@ -312,7 +415,7 @@ class LiveService:
         self._tick_lock.release()
         if self._subscribe and self.exchange is not None:
             self.exchange.close_transport(deadline)
-        for pool in (self._symbols, self._warmers, self._checks, self._hot_reads, self._reads):
+        for pool in (self._symbols, self._warmers, self._checks, self._order_reads, self._hot_reads, self._reads):
             pool.shutdown(wait=False, cancel_futures=True)
         if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
             return False
@@ -519,13 +622,45 @@ class LiveService:
             self.db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value)))
         self.settings[key] = value
 
+    @staticmethod
+    def _load_chart(db, task):
+        checkpoint = task.get("checkpoint")
+        if not checkpoint or checkpoint.get("bars") or not checkpoint.get("last_close_ms"):
+            return False  # Older snapshots already contain all their bars.
+        row = db.execute("SELECT bars FROM job_charts WHERE task_id=? AND last_close_ms=?",
+                         (task["id"], checkpoint["last_close_ms"])).fetchone()
+        if row is None:
+            return False
+        checkpoint["bars"] = json.loads(row[0])
+        return True
+
     def _save(self, task, event=None):
         task["updated_ms"] = self.clock()
+        checkpoint = task.get("checkpoint") or {}
+        bars = checkpoint.get("bars")
+        # A confirmed bar replaces the whole checkpoint. Its historical bars
+        # are immutable, unlike the signal, order and trade in the job row.
+        body = task
+        write_chart = False
+        if bars and checkpoint.get("last_close_ms"):
+            body = dict(task, checkpoint=dict(checkpoint, bars=[]))
+            write_chart = self._saved_charts.get(task["id"]) is not bars
         with self.db:
             self.db.execute("INSERT INTO jobs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body=excluded.body",
-                            (task["id"], json.dumps(task, ensure_ascii=False, allow_nan=False)))
+                            (task["id"], json.dumps(body, ensure_ascii=False, allow_nan=False)))
+            if write_chart:
+                self.db.execute("INSERT OR REPLACE INTO job_charts VALUES (?,?,?)",
+                                (task["id"], checkpoint["last_close_ms"],
+                                 json.dumps(bars, separators=(",", ":"), allow_nan=False)))
             if event:
                 self._journal(task["id"], *event)
+        if write_chart:
+            self._saved_charts[task["id"]] = bars
+            if self.production_market is not None and task["control"] not in INACTIVE_TASKS:
+                try:
+                    self.production_market.committed((task["symbol"], task["interval"]), bars)
+                except Exception:
+                    LOGGER.exception("Cannot publish committed public candles to paper consumers")
 
     def _journal(self, task_id, kind, message, data=None, notify=False):
         task = self.tasks.get(task_id) if notify and kind not in TRADE_NOTICES else None
@@ -575,6 +710,9 @@ class LiveService:
         if view["config"] is not None:
             view["config"].setdefault("entry_tolerance_bps", 0)
         position = view["position"]
+        if position and trade:
+            position["target_working_type"] = target_working_type(trade)
+            position["protection_pair_active"] = bool(trade.get("protection_pair_active"))
         if position and position.get("checked_ms"):
             mark = self.feed.mark(task["symbol"], position["checked_ms"])
             if mark:
@@ -602,10 +740,13 @@ class LiveService:
                 "environment": self.environment, "configured": self.exchange is not None, "enabled": self.enabled,
                 **({"rest_route": route} if route in ("primary", "backup") else {}),
                 "supports_entry_tolerance": True,
+                "new_entry_triggers": {"stop": STOP_WORKING_TYPE, "target": TARGET_WORKING_TYPE},
                 "supports_position_mode": True, "demo_contract_sync": self.environment == "demo",
                 "entry_transport": self._transport_status(settings),
-                "market_streams": self.feed.status(),
+                "market_streams": self.feed.status(), "execution_health": self._execution_health(),
+                **({"production_market": self.production_market.status()} if self.production_market else {}),
                 "account_stream": self.user_feed.status(),
+                "request_weight": self._weight_status(),
                 "position_mode": ("hedge" if self.hedge_mode else "one_way") if self.hedge_mode is not None else None,
                 "paused": settings.get("paused", False), "account": copy.deepcopy(account),
                 "limits": settings.get("limits", {"max_notional": None, "daily_loss": None}),
@@ -662,6 +803,7 @@ class LiveService:
             if row is None:
                 raise KeyError("实盘任务不存在")
             task = json.loads(row["body"])
+            self._load_chart(db, task)
             apply_reconciliations(db, task)
             chart = LiveSignals.saved_chart(task.get("checkpoint"))
             events = db.execute("SELECT * FROM events WHERE task_id=? OR task_id IS NULL ORDER BY id DESC LIMIT 150",
@@ -727,6 +869,7 @@ class LiveService:
                 self.db.execute("DELETE FROM events WHERE task_id=?", (identifier,))
                 self.db.execute("DELETE FROM jobs WHERE id=?", (identifier,))
             del self.tasks[identifier]
+            self._saved_charts.pop(identifier, None)
             self.series.pop(identifier, None)
         return {"deleted": True}
 
@@ -984,6 +1127,8 @@ class LiveService:
             self._refresh.flat_checks.pop(identifier, None)
             if action in {"start", "resume", "close", "stop"}:
                 self._refresh.invalidate()
+                if action in {"close", "stop"}:
+                    self._retry_at = 0
             self._wake.set()
             return self._public(task)
 
@@ -1041,36 +1186,82 @@ class LiveService:
 
     def _run(self):
         while not self.draining.is_set():
-            self._wake.clear()
-            self._recovery.consume_wake()
-            started = self.clock()
             try:
-                self.tick(scheduled=True)
-                self.heartbeat_ms = self.clock()
+                self._wake.clear()
+                self._recovery.consume_wake()
+                started = self.clock()
+                if self.tick(scheduled=True):
+                    if self._execution_health()["stalled"]:
+                        with self.lock:
+                            self._require_reconciliation()
+                            self._stalled.clear()
+                        LOGGER.warning("%s executor resumed, forcing full reconciliation", self.environment)
+                    self.heartbeat_ms = self.clock()
+                    self._last_progress = time.monotonic()
+                delay = self._next_delay(started)
+                if not self.draining.is_set():
+                    self._wake.wait(delay)
             except Exception:
-                LOGGER.exception("execution tick failed")
-            with self.lock:
-                jobs = [t for t in self.tasks.values() if t["control"] == "running"]
-                active = [t for t in self.tasks.values() if t["control"] not in INACTIVE_TASKS]
-                now = self.clock()
-                delay = next_delay(jobs, started, now, streaming=self._refresh.streaming)
-                if active and self.connected:
-                    delay = min(delay, self._refresh.delay(active, now, self._exposed(active)))
-                elif active:
-                    retry_ms = URGENT_MS if any(map(urgent, active)) else POLL_MS
-                    delay = min(delay, retry_ms / 1000)
-                checkpoints = {}
-                for task in jobs:
-                    key = task["symbol"], task["interval"]
-                    stamp = (task.get("checkpoint") or {}).get("last_close_ms") or 0
-                    checkpoints[key] = min(stamp, checkpoints.get(key, stamp))
-                self.feed.acknowledge(checkpoints)
-                # A market acknowledgement can clear the shared wake flag even
-                # when a private event arrived during REST or order processing.
-                if (self._recovery.consume_wake() or self.user_feed.pending()) and active:
-                    self._wake.set()
-            if not self.draining.is_set():
-                self._wake.wait(delay)
+                LOGGER.exception("%s execution tick failed", self.environment)
+                with self.lock:
+                    self._require_reconciliation()
+                self.draining.wait(1)
+
+    def _next_delay(self, started):
+        with self.lock:
+            jobs = [t for t in self.tasks.values() if t["control"] == "running"]
+            active = [t for t in self.tasks.values() if t["control"] not in INACTIVE_TASKS]
+            now = self.clock()
+            if active:
+                until = self._budget.snapshot()["cooldown_until_ms"] or self._retry_at
+                if until > now:
+                    # Do not spin on pending pushes while the exchange cannot be queried.
+                    return min(POLL_MS, until - now) / 1000
+            delay = next_delay(jobs, started, now, streaming=self._refresh.streaming)
+            if active and self.connected:
+                delay = min(delay, self._refresh.delay(active, now, self._exposed(active)))
+            elif active:
+                retry_ms = URGENT_MS if any(map(urgent, active)) else POLL_MS
+                delay = min(delay, retry_ms / 1000)
+            checkpoints = {}
+            for task in jobs:
+                key = task["symbol"], task["interval"]
+                stamp = (task.get("checkpoint") or {}).get("last_close_ms") or 0
+                checkpoints[key] = min(stamp, checkpoints.get(key, stamp))
+            self.feed.acknowledge(checkpoints)
+            # A market acknowledgement can clear the shared wake flag even
+            # when a private event arrived during REST or order processing.
+            if (self._recovery.consume_wake() or self.user_feed.pending()) and active:
+                self._wake.set()
+            return delay
+
+    def _weight_status(self):
+        snapshot = self._budget.snapshot()
+        snapshot.pop("generation")
+        snapshot["retry_at_ms"] = self._retry_at if self._retry_at > self.clock() else None
+        return snapshot
+
+    def _defer_checks(self, jobs, scheduled):
+        quota = self._budget.snapshot()
+        self._refresh.factor = quota["factor"]
+        if quota["generation"] != self._limit_generation:
+            self._limit_generation = quota["generation"]
+            self._require_reconciliation()
+            self._retry_at = 0
+            for task in jobs:
+                self._preparation.invalidate(task["symbol"])
+                self._recovery.discard(task["id"])
+        if quota["cooldown_until_ms"]:
+            code = quota["status"]
+            reason = "IP 暂时封禁" if code == 418 else "请求限流"
+            message = f"币安 HTTP {code} · {reason}，等待冷却" if code else "等待请求冷却"
+            self._record_connection(message, jobs, None, {
+                "error_type": "rate_limit", "http_status": code,
+                "cooldown_until_ms": quota["cooldown_until_ms"],
+                "used_weight_1m": quota["exchange_used"],
+            }, deferred=True)
+            return True
+        return scheduled and self.clock() < self._retry_at
 
     def _exposed(self, jobs):
         return bool(self.last_open_order_margin or any(self.account_positions.values())
@@ -1095,20 +1286,33 @@ class LiveService:
                     except Exception as exc:
                         LOGGER.warning("Private stream unavailable, using REST (%s)", type(exc).__name__)
                     try:
+                        self._share_sources(jobs)
                         self.feed.sync((t["symbol"], t["interval"]) for t in jobs)
-                        self.feed.validate_windows(self._checks, self.exchange)
                     except Exception:
                         # A public-stream failure must never prevent order reconciliation.
                         LOGGER.exception("public subscription failed; using REST")
                 if not jobs:
-                    return
+                    return True
+                if self._defer_checks(jobs, scheduled):
+                    return True
                 self.reconciling.set()
-                if not self.settings.get("paused"):
+                if not self.settings.get("paused") and self._refresh.factor < 4:
                     self._preparation.schedule(self._warmers, self.exchange, self.clock, self.draining, jobs)
-            self._connection_supervised(jobs, scheduled)
+            try:
+                self._connection_supervised(jobs, scheduled)
+            except ReadTimeout as exc:
+                with self.lock:
+                    self._require_reconciliation()
+                    self._record_connection(str(exc), jobs, None, exc.diagnostics)
+            return True
         finally:
             self.reconciling.clear()
             self._tick_lock.release()
+
+    def _require_reconciliation(self):
+        self._refresh.invalidate()
+        self._startup_reconciliation = True
+        self.position_mode_checked_ms = None
 
     @contextmanager
     def _outside_lock(self):
@@ -1124,12 +1328,30 @@ class LiveService:
         with self._outside_lock():
             return operation(*args, **kwargs)
 
+    def _audit_read(self, protected, operation, *args, **kwargs):
+        if protected and isinstance(self.exchange, BinanceExecution):
+            return self._reads.submit(self.exchange.protection_read, operation, *args, **kwargs)
+        return self._reads.submit(operation, *args, **kwargs)
+
+    def _order_read(self, operation, *args, **kwargs):
+        # A pause must not suppress reconciliation of an already-submitted order.
+        # No detached thread is allowed to mutate a task or send an order.
+        if isinstance(self.exchange, BinanceExecution) and operation == self.exchange.position:
+            future = self._order_reads.submit(self.exchange.protection_read, operation, *args, **kwargs)
+        else:
+            future = self._order_reads.submit(operation, *args, **kwargs)
+        with self._outside_lock():
+            wait_reads([future])
+        return future.result()
+
     def _await_reads(self, task, *futures):
         epoch = self._controls.get(task["id"]), self._account_epoch
-        with self._outside_lock():
-            wait(futures)
-        if self.draining.is_set() or epoch != (self._controls.get(task["id"]), self._account_epoch):
-            raise ControlChanged()
+        try:
+            with self._outside_lock():
+                wait_reads(futures)
+        finally:
+            if self.draining.is_set() or epoch != (self._controls.get(task["id"]), self._account_epoch):
+                raise ControlChanged()
         return [future.result() for future in futures]
 
     def _read(self, task, operation, *args, **kwargs):
@@ -1188,6 +1410,9 @@ class LiveService:
             started = self.clock()
             day = self._day_start(started)
             schedule = self._refresh
+            if ((schedule.background and overdue(schedule.background.futures()))
+                    or any(overdue(fs) for _, fs in schedule.flat_reads.values())):
+                raise ReadTimeout("background")
             schedule.streaming, changes = self.user_feed.drain()
             if changes.full:
                 # A stream has no replay cursor. Reconcile the entire account
@@ -1201,18 +1426,21 @@ class LiveService:
             reads = AccountReads(self.exchange, self._hot_reads, started, day, schedule.revision)
             reads.pushed = changes.balance or changes.full
             force = not scheduled or self._startup_reconciliation or not self.connected or changes.full
-            prepare = not self.settings.get("paused") and schedule.preclose(jobs, started)
+            # With an account stream, use the 1s risk warmup instead of
+            # fetching the same balance, income and mode 15s before close.
+            prepare = (not schedule.streaming and schedule.factor == 1 and not self.settings.get("paused")
+                       and schedule.preclose(jobs, started))
             rollover = schedule.income_ms is None or schedule.income_ms < day
             balance_period = schedule.balance_period(self._exposed(jobs))
-            warm = scheduled and not self.settings.get("paused") and schedule.warm_risk(jobs, started)
+            warm = scheduled and schedule.factor < 4 and not self.settings.get("paused") and schedule.warm_risk(jobs, started)
             if force or reads.pushed or rollover:
                 schedule.clear_prefetch()
             background = self.started and scheduled and not (force or reads.pushed or rollover)
             requested = dict(
                 balance=force or prepare or changes.balance or due(schedule.balance_ms, started, balance_period),
-                income=force or prepare or changes.income or rollover or due(schedule.income_ms, started, INCOME_MS),
+                income=force or prepare or changes.income or rollover or due(schedule.income_ms, started, INCOME_MS * schedule.factor),
                 mode=prepare or changes.full or changes.config or not self.connected
-                or due(self.position_mode_checked_ms, started, MODE_MS))
+                or due(self.position_mode_checked_ms, started, MODE_MS * schedule.factor))
             if warm:
                 requested.update(balance=True, income=True, mode=True)
             if background:
@@ -1270,7 +1498,7 @@ class LiveService:
                 # Another worker may upgrade this round from balance only to
                 # full risk checks. Do not wait for an upgraded read under lock.
                 while any(not f.done() for f in reads.futures()):
-                    self._io(wait, reads.futures())
+                    self._io(wait_reads, reads.futures())
                 if reads.client is self.exchange:
                     reads.account = self._read_snapshot_result(reads)
         except (ExchangeError, ValueError, KeyError, DecimalException) as exc:
@@ -1279,11 +1507,14 @@ class LiveService:
             LOGGER.exception("account snapshot failed")
             failure = ExchangeError("账户对账失败")
         finally:
-            ready.set_result(reads.account)
-        wait(workers)
+            ready.set_result(None if failure else reads.account)
+        # Only symbol workers may place orders. Do not detach one on a read timeout.
+        # Recheck their completion even if a Future notification is missed.
+        while any(not worker.done() for worker in workers):
+            wait(workers, timeout=1)
         for worker in workers:
             error = worker.result()
-            failure = failure or error
+            failure = error if isinstance(error, ReadTimeout) else failure or error
         with self.lock:
             if self.draining.is_set() or reads.client is not self.exchange:
                 return
@@ -1293,7 +1524,7 @@ class LiveService:
                 now = self.clock()
                 reads = AccountReads(self.exchange, self._reads, now, self._day_start(now), schedule.revision)
                 reads.request(income=True)
-                self._io(wait, reads.futures())
+                self._io(wait_reads, reads.futures())
                 if self.draining.is_set() or reads.client is not self.exchange:
                     return
                 try:
@@ -1301,6 +1532,8 @@ class LiveService:
                 except (ExchangeError, ValueError, KeyError, DecimalException) as exc:
                     failure = exc
             if failure:
+                if isinstance(failure, ReadTimeout):
+                    self._startup_reconciliation = True
                 schedule.invalidate()
                 self.position_mode_checked_ms = None
                 self._record_connection(str(failure) or "对账未完成", jobs, None, getattr(failure, "diagnostics", None))
@@ -1345,7 +1578,7 @@ class LiveService:
                     else:
                         LOGGER.warning("%s %s: %s", self.environment, task["symbol"], exc)
                 except (ExchangeError, ValueError, KeyError, DecimalException) as exc:
-                    failure = failure or exc
+                    failure = exc if isinstance(exc, ReadTimeout) else failure or exc
                     if task["control"] == "running":
                         self._state(task, "recovering", "对账或行情中断，暂停开仓")
                     elif task["control"] in FINISHING_TASKS:
@@ -1382,13 +1615,14 @@ class LiveService:
         reason = "持仓的止盈止损已确认" if protected else "账户空仓且无待处理委托"
         return CONNECTION_WARNING_MS, reason
 
-    def _record_connection(self, message, jobs, account, diagnostics=None):
+    def _record_connection(self, message, jobs, account, diagnostics=None, *, deferred=False):
         connected = not message
         now = self.clock()
         started = self.connection_failed_since_ms
         elapsed = max(0, now - started) if started is not None else 0
         data = {"started_ms": started if started is not None else now, "elapsed_seconds": elapsed // 1000}
         if connected:
+            self._failures = self._retry_at = 0
             if started is not None:
                 with self.db:
                     self._journal(None, "connection", "交易连接已恢复并完成本轮对账",
@@ -1398,6 +1632,10 @@ class LiveService:
             self.last_reconciled_ms = now
             self._startup_reconciliation = False
         else:
+            if not deferred:
+                self._failures = min(self._failures + 1, 5)
+                cap = URGENT_MS if any(map(urgent, jobs)) else 10_000 if self._exposed(jobs) else 30_000
+                self._retry_at = now + min(cap, POLL_MS * (2 ** (self._failures - 1)))
             delay, reason = self._connection_alert_delay(jobs)
             level = None
             if not delay or elapsed >= CRITICAL_CONNECTION_ALERT_MS:
@@ -1491,9 +1729,9 @@ class LiveService:
                     raise ExchangeError("币安持仓与已确认的双向模式不一致")
         else:
             position, orders, algos = self._await_reads(task, *prepared) if prepared else self._await_reads(
-                task, self._reads.submit(self.exchange.position, symbol, **self._position_side_args(owned_side)),
-                self._reads.submit(self.exchange.open_orders, symbol),
-                self._reads.submit(self.exchange.open_algos, symbol))
+                task, self._audit_read(owned_side, self.exchange.position, symbol, **self._position_side_args(owned_side)),
+                self._audit_read(owned_side, self.exchange.open_orders, symbol),
+                self._audit_read(owned_side, self.exchange.open_algos, symbol))
             if hedge:
                 orders = self._orders_for_position_side(orders, owned_side)
                 algos = self._orders_for_position_side(algos, owned_side)
@@ -1587,7 +1825,7 @@ class LiveService:
                 self._discard_signal(task, str(exc), rejected=True)
         elif self._await_reads(task, ready)[0] is None:
             self._state(task, "recovering", "账户对账未完成")
-        else:
+        elif task["status"] != "running" or task.get("message") != "等待确认收盘信号":
             self._state(task, "running", "等待确认收盘信号")
 
     def _unassigned_hedge_activity(self, task):
@@ -1616,8 +1854,8 @@ class LiveService:
         data = self._preparation.get(symbol, self.clock(), "filters")
         if data is None:
             data = self._market_read(task, self.exchange.filters, symbol)
-        if data["status"] != "TRADING" or data["marginAsset"] != "USDT" or data["contractType"] != "PERPETUAL":
-            raise MarketUnavailable("该合约不属于可交易的 USDT 永续")
+        if not supports_execution(data, symbol):
+            raise MarketUnavailable("该环境的合约类型、交易状态或委托类型不满足执行要求")
         return {item["filterType"]: item for item in data["filters"]}
 
     @staticmethod
@@ -1653,7 +1891,9 @@ class LiveService:
         checkpoint = task.get("checkpoint")
         engine = self.series.get(task["id"])
         if engine is None:
-            engine = LiveSignals(task["source_config"], tick_size, state=checkpoint)
+            # Restoring hundreds of candles can fault in swapped pages. Do not
+            # hold up other symbols or install a result after a control change.
+            engine = self._read(task, LiveSignals, task["source_config"], tick_size, state=checkpoint)
             self.series[task["id"]] = engine
         last = engine.last_close_ms
         interval = task["interval"]
@@ -1946,7 +2186,8 @@ class LiveService:
             self._entries.acquire()
         try:
             now = self.clock()
-            if (self.draining.is_set() or self.settings.get("paused") or self._startup_reconciliation
+            if (self.draining.is_set() or self._execution_health()["stalled"]
+                    or self.settings.get("paused") or self._startup_reconciliation
                     or epoch != self._account_epoch or reads.revision != self._refresh.revision
                     or self.user_feed.pending()
                     or task["control"] != "running" or task.get("signal") is not signal
@@ -2186,6 +2427,7 @@ class LiveService:
         signal["attempt"] += 1
         client_id = "qe" + uuid.uuid4().hex
         task["order"] = {"id": client_id, "budget": str(budget), "position_side": position_side,
+                         "target_working_type": TARGET_WORKING_TYPE,
                          "margin": str(budget / signal["config"]["leverage"]), "sent_ms": self.clock()}
         if cross_stress:
             task["order"]["cross_stress"] = cross_stress
@@ -2201,7 +2443,9 @@ class LiveService:
         def before_send():
             with self.lock:
                 now = self.clock()
-                if (self.draining.is_set() or task["control"] != "running" or self.settings.get("paused")
+                if (self.draining.is_set() or self._execution_health()["stalled"]
+                        or self._budget.snapshot()["generation"] != self._limit_generation
+                        or task["control"] != "running" or self.settings.get("paused")
                         or request.get("cancel_reentry") or client is not self.exchange
                         or not self._mode_matches() or self._mode_change
                         or self.settings.get("entry_auth_blocked") or transport_epoch != self._transport_epoch
@@ -2259,12 +2503,12 @@ class LiveService:
         self._record_order(task, order)
         if task.get("order") and not task.get("trade"):
             # The immediate result can omit fill fields while the order query includes them.
-            confirmed = self._io(self.exchange.query_order, task["symbol"], client_id)
+            confirmed = self._order_read(self.exchange.query_order, task["symbol"], client_id)
             if confirmed is not None:
                 self._record_order(task, confirmed)
 
     def _reconcile_entry(self, task, amount, orders):
-        order = self._io(self.exchange.query_order, task["symbol"], task["order"]["id"])
+        order = self._order_read(self.exchange.query_order, task["symbol"], task["order"]["id"])
         if order is None:
             if amount or orders:
                 self._block(task, "开仓请求结果不明，发现未确认的持仓或委托")
@@ -2308,6 +2552,7 @@ class LiveService:
                     "entry_time_ms": int(order.get("updateTime") or self.clock()), "entry_reference": signal["reference"],
                     "margin": signal["config"]["margin"], "margin_mode": margin_settings(signal["config"])[0],
                     "initial_stop": signal["stop"], "stop": signal["stop"], "target": signal["target"],
+                    "target_working_type": target_working_type(task["order"]),
                     "protection_deadline": self.clock() + PROTECTION_TIMEOUT_MS,
                     "stop_id": "qs" + identifier[2:], "target_id": "qt" + identifier[2:], "leverage": signal["config"]["leverage"],
                     "entry_order_id": order["orderId"],
@@ -2329,7 +2574,7 @@ class LiveService:
                 entry_data.update(timing=dict(timing, fill_ms=trade["entry_time_ms"]), signal_time_ms=signal["close_ms"])
             self._state(task, "protecting", "开仓已成交，确认止盈止损", "entry_filled" if initial_fill else None,
                         entry_data, initial_fill)
-            position = self._io(self.exchange.position, task["symbol"], **self._position_side_args(position_side))
+            position = self._order_read(self.exchange.position, task["symbol"], **self._position_side_args(position_side))
             amount = decimal(position["positionAmt"])
             if amount and (amount > 0) == (trade["side"] == "long") and abs(amount) <= quantity:
                 confirmed = self._ensure_protection(task, task["trade"], [])
@@ -2353,9 +2598,11 @@ class LiveService:
     def _matching_protection(row, trade, kind, price):
         expected_side = "SELL" if trade["side"] == "long" else "BUY"
         position_side = trade.get("position_side", "BOTH")
-        return (row.get("positionSide", "BOTH") == position_side
+        expected = protection_working_type(trade, kind)
+        return (kind in ("STOP_MARKET", "TAKE_PROFIT_MARKET") and expected in ("MARK_PRICE", "CONTRACT_PRICE")
+                and row.get("positionSide", "BOTH") == position_side
                 and row.get("side") == expected_side and row.get("orderType", row.get("type")) == kind
-                and row.get("workingType") == "MARK_PRICE" and str(row.get("closePosition")).lower() == "true"
+                and row.get("workingType") == expected and str(row.get("closePosition")).lower() == "true"
                 and decimal(row.get("triggerPrice", 0)) == decimal(price))
 
     def _ensure_protection(self, task, trade, algos):
@@ -2363,6 +2610,7 @@ class LiveService:
             return
         # Historical confirmation IDs also prevent duplicate submissions. Keep
         # current alert eligibility separate when either order stops matching.
+        was_active = trade.get("protection_pair_active")
         trade["protection_pair_active"] = False
         symbol = task["symbol"]
         close_side = "SELL" if trade["side"] == "long" else "BUY"
@@ -2372,7 +2620,7 @@ class LiveService:
                                             ("target_id", "target", "TAKE_PROFIT_MARKET")):
             client_id = trade[id_field]
             try:
-                existing = active.get(client_id) or self._io(self.exchange.query_algo, symbol, client_id)
+                existing = active.get(client_id) or self._order_read(self.exchange.query_algo, symbol, client_id)
                 submission = id_field + "_submitted"
                 if existing is None and not trade.get(id_field + "_confirmed") and not trade.get(submission):
                     trade[submission] = True
@@ -2380,6 +2628,7 @@ class LiveService:
                     try:
                         existing = self._io(self.exchange.protect,
                             symbol, close_side, None, decimal(trade[price_field]), kind, client_id,
+                            working_type=protection_working_type(trade, kind),
                             **self._position_side_args(trade.get("position_side")),
                         )
                     except ExchangeError as exc:
@@ -2396,9 +2645,10 @@ class LiveService:
                     self._block(task, "币安保护单与原计划不一致，请核对持仓", "protection_missing")
                     return
                 active[client_id] = existing
-                trade[id_field + "_confirmed"] = True
-                if id_field == "stop_id":
-                    self._save(task)
+                if not trade.get(id_field + "_confirmed"):
+                    trade[id_field + "_confirmed"] = True
+                    if id_field == "stop_id":
+                        self._save(task)
             except ExchangeRequestCancelled:
                 raise
             except (ExchangeError, ValueError):
@@ -2411,6 +2661,11 @@ class LiveService:
         # Persist the initial confirmation of both orders with its notification.
         trade["protection_pair_active"] = True
         message = "止盈止损保护单已确认"
+        # _position_view already committed the fresh position and pair. Keep
+        # checking both orders every audit, without two more FULL commits.
+        if (already_confirmed and was_active and task["status"] == task["control"]
+                and task.get("message") == message):
+            return list(active.values())
         details = opening_notice_details(trade) if not already_confirmed else None
         if task["control"] not in FINISHING_TASKS:
             self._state(task, task["control"], message, None if already_confirmed else "protection_confirmed",
@@ -2425,7 +2680,7 @@ class LiveService:
         symbol = task["symbol"]
         self._position_view(task, position, algos)
         if task.get("order"):
-            order = self._io(self.exchange.query_order, symbol, task["order"]["id"])
+            order = self._order_read(self.exchange.query_order, symbol, task["order"]["id"])
             if order is None or order["status"] not in TERMINAL:
                 if amount:
                     self._ensure_protection(task, trade, algos)
@@ -2435,7 +2690,7 @@ class LiveService:
             self._record_order(task, order)
             return True
         if trade.get("emergency_id"):
-            emergency = self._io(self.exchange.query_order, symbol, trade["emergency_id"])
+            emergency = self._order_read(self.exchange.query_order, symbol, trade["emergency_id"])
             if (amount or task["control"] in FINISHING_TASKS) and (
                 emergency is None or emergency["status"] not in TERMINAL
             ):
@@ -2474,7 +2729,7 @@ class LiveService:
         open_ids = self._algo_ids(algos)
         for field in ("stop_id", "target_id"):
             if trade.get(field + "_confirmed") and trade[field] not in open_ids:
-                existing = self._io(self.exchange.query_algo, symbol, trade[field])
+                existing = self._order_read(self.exchange.query_algo, symbol, trade[field])
                 if not existing or existing.get("algoStatus") in {"CANCELED", "CANCELLED", "REJECTED", "EXPIRED"}:
                     self._block(task, "币安保护单已撤销或失效，请核对持仓", "protection_missing")
                     return True
@@ -2519,7 +2774,7 @@ class LiveService:
     def _reconcile_manual_close(self, task, attempt):
         trade = task["trade"]
         symbol = task["symbol"]
-        order = self._io(self.exchange.query_order, symbol, attempt["id"])
+        order = self._order_read(self.exchange.query_order, symbol, attempt["id"])
         if order is None or order["status"] not in TERMINAL:
             if self.clock() - attempt["sent_ms"] >= PROTECTION_TIMEOUT_MS:
                 self._block(task, "平仓委托仍待确认，请核对币安委托", "close_uncertain")
@@ -2528,7 +2783,7 @@ class LiveService:
         if order.get("positionSide", "BOTH") != position_side:
             self._block(task, "平仓委托方向与任务持仓不一致，请核对币安", "close_uncertain")
             return
-        position = self._io(self.exchange.position, symbol, **self._position_side_args(position_side))
+        position = self._order_read(self.exchange.position, symbol, **self._position_side_args(position_side))
         remaining = decimal(position["positionAmt"])
         attempt["final"] = True
         if remaining:
@@ -2543,7 +2798,7 @@ class LiveService:
         if trade.get("emergency_id") or task.get("order") or task["control"] == "takeover":
             return
         side_args = self._position_side_args(trade.get("position_side"))
-        amount = decimal(self._io(self.exchange.position, task["symbol"], **side_args)["positionAmt"])
+        amount = decimal(self._order_read(self.exchange.position, task["symbol"], **side_args)["positionAmt"])
         if not amount or (amount > 0) != (trade["side"] == "long") or abs(amount) > decimal(trade["exact_quantity"]):
             return
         client_id = "qx" + uuid.uuid4().hex
@@ -2563,7 +2818,7 @@ class LiveService:
 
     def _record_close(self, task):
         trade = task["trade"]
-        rows = self._io(self.exchange.trades, task["symbol"], max(0, trade["signal_time_ms"] - 1))
+        rows = self._order_read(self.exchange.trades, task["symbol"], max(0, trade["signal_time_ms"] - 1))
         positions, exits = trade_fills(trade, rows)
         quantity = sum((decimal(row["qty"]) for row in exits), Decimal(0))
         entered = sum((decimal(row["qty"]) for row in positions), Decimal(0))
@@ -2571,8 +2826,8 @@ class LiveService:
             self._state(task, "recovering", "空仓，等待实际成交明细对账")
             return
         exit_stamp = max(int(row["time"]) for row in exits)
-        income = self._io(self.exchange.income, min(int(row["time"]) for row in positions))
-        amounts = self._io(close_amounts, self.exchange, task["symbol"], dict(trade, exit_time_ms=exit_stamp),
+        income = self._order_read(self.exchange.income, min(int(row["time"]) for row in positions))
+        amounts = self._order_read(close_amounts, self.exchange, task["symbol"], dict(trade, exit_time_ms=exit_stamp),
                            positions, exits, income)
         trade.update(status="closed", exit_time_ms=exit_stamp,
                      exit_fill=float(sum((decimal(row["price"]) * decimal(row["qty"]) for row in exits), Decimal(0)) / quantity),

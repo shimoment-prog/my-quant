@@ -162,19 +162,20 @@ class RequestBudgetTests(unittest.TestCase):
             first._get("/fapi/v1/exchangeInfo")
             second._get("/fapi/v1/klines", {"limit": 2})
             first._get("/fapi/v1/klines", {"limit": 1500})
-        self.assertEqual(budget.acquire.call_args_list, [unittest.mock.call(weight)
+        self.assertEqual(budget.acquire.call_args_list, [unittest.mock.call(weight, stop_event=None, paper=True)
                                                        for weight in [20, 1, 1, 10, 10]])
 
     def test_http_429_is_charged_reported_and_honors_retry_after(self):
         budget = unittest.mock.Mock()
+        budget.observe.return_value = 7
         error = urllib.error.HTTPError("https://fapi.binance.com/fapi/v1/time", 429,
                                        "Too Many Requests", {"Retry-After": "7"}, None)
         with patch(MODULE + "._REQUEST_WEIGHT_BUDGET", budget), \
                 patch(MODULE + ".urllib.request.urlopen", side_effect=error):
             with self.assertRaisesRegex(MarketDataError, "HTTP 429.*shared cooldown 7"):
                 BinancePublicClient().server_time()
-        budget.acquire.assert_called_once_with(1)
-        budget.defer.assert_called_once_with(7)
+        budget.acquire.assert_called_once_with(1, stop_event=None, paper=True)
+        budget.observe.assert_called_once_with(error.headers, 429)
 
     def test_only_retention_error_on_agg_trades_selects_an_archive(self):
         for code, expected in [(-4166, _AggTradeWindowExpired), (-1121, MarketDataError)]:
@@ -190,6 +191,20 @@ class RequestBudgetTests(unittest.TestCase):
 class RestTests(unittest.TestCase):
     def setUp(self):
         self.client = BinancePublicClient()
+
+    def test_paper_commodity_perpetuals_require_trading_usdt_and_commodity(self):
+        metals_oil = [dict(symbol_info(s, "0.01", "0.001"), contractType="TRADIFI_PERPETUAL",
+                           underlyingType="COMMODITY") for s in ("XAGUSDT", "BZUSDT", "CLUSDT")]
+        excluded = [dict(metals_oil[0], symbol=f"OTHER{i}USDT", **change)
+                    for i, change in enumerate([{"status": "PENDING_TRADING"}, {"quoteAsset": "USDC"},
+                                                {"marginAsset": "USDC"}, {"underlyingType": "EQUITY"},
+                                                {"contractType": "CURRENT_QUARTER"}])]
+        with patch.object(self.client, "_get", return_value={"symbols": metals_oil + excluded}):
+            self.assertEqual([r["symbol"] for r in self.client.symbols()], ["BZUSDT", "CLUSDT", "XAGUSDT"])
+            self.assertEqual(self.client.filters("XAGUSDT")["qty_step"], "0.001")
+            self.assertEqual(self.client.filters("CLUSDT")["tick_size"], "0.01")
+            with self.assertRaises(MarketDataError):
+                self.client.filters("OTHER0USDT")
 
     def test_symbols_filter_and_per_symbol_market_lot_values(self):
         btc, eth = symbol_info(), symbol_info("ETHUSDT", "0.01", "0.002")
@@ -501,6 +516,9 @@ class ImmediateEvent:
 
 
 class FakeSocket:
+    def getstatus(self):
+        return 101
+
     def __init__(self, messages):
         self.messages = iter(messages)
         self.closed = False
@@ -557,6 +575,28 @@ class FeedTests(unittest.TestCase):
         self.assertTrue(any("忽略无效行情" in data["message"] for kind, data in events if kind == "connection"))
         self.assertEqual(events[-1][1]["status"], "disconnected")
         self.assertIn("btcusdt@aggTrade/btcusdt@kline_1m", create.call_args[0][0])
+        self.assertIn("/market/stream?streams=", create.call_args[0][0])
+        self.assertEqual(create.call_args.kwargs["redirect_limit"], 0)
+        self.assertEqual(create.call_args.kwargs["http_no_proxy"], ["*"])
+
+    def test_rest_returns_to_ws_and_replays_before_emitting_new_quote(self):
+        events = []
+        client = rest_client([[rest_quote(22)]])
+        def receive(kind, data):
+            events.append((kind, data))
+            if kind == "quote":
+                feed.stop()
+        feed = MarketFeed("BTCUSDT", "1m", receive, client)
+        feed._stop = ImmediateEvent()
+        create = unittest.mock.Mock(side_effect=[OSError("down"), FakeSocket([quote_message()])])
+        with patch(MODULE + ".importlib.import_module", return_value=fake_websocket(create)), \
+             patch(MODULE + ".time.monotonic", side_effect=[0, 0, 61, 62, 62, 62]):
+            feed._run()
+        self.assertEqual(create.call_count, 2)
+        connected = [d for k, d in events if k == "connection" and d["status"] == "connected"]
+        self.assertEqual([d["source"] for d in connected], ["rest_agg_trades", "binance_ws"])
+        self.assertTrue(connected[-1]["recovered"])
+        self.assertEqual([d["trade_id"] for k, d in events if k == "quote"], [24])
 
     def test_websocket_failure_falls_back_to_real_trades_and_reports_recovery(self):
         events = []
@@ -609,7 +649,7 @@ class FeedTests(unittest.TestCase):
         client = BinancePublicClient()
         feed = MarketFeed("BTCUSDT", "1m", lambda *event: events.append(event), client)
         with patch(MODULE + ".importlib.import_module", side_effect=ImportError("websocket-client")), \
-                patch.object(feed, "_run_rest") as fallback:
+                patch.object(feed, "_run_rest", return_value=False) as fallback:
             feed._run()
         fallback.assert_called_once_with()
         self.assertEqual(events[-1][1]["status"], "disconnected")

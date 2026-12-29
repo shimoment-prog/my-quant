@@ -2,12 +2,16 @@
 
 from collections import defaultdict
 from contextlib import contextmanager
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
+from io import BytesIO
 import select
 import ssl
 import threading
 from time import monotonic
 from urllib.error import HTTPError
+
+
+MAX_ERROR_BYTES = 8192
 
 
 class RestPool:
@@ -56,7 +60,17 @@ class RestPool:
             conn.request(request.get_method(), request.selector, request.data, dict(request.header_items()))
             response = conn.getresponse()
             if not 200 <= response.status < 300:
-                raise HTTPError("", response.status, "", response.headers, response)
+                # Closing a persistent connection also closes its HTTPResponse.
+                # Capture a complete, bounded error body before releasing it.
+                # Retain the status and rate-limit headers even on read failure.
+                with response:
+                    try:
+                        body = response.read(MAX_ERROR_BYTES + 1)
+                        if len(body) > MAX_ERROR_BYTES or response.length not in (None, 0):
+                            body = b""
+                    except (HTTPException, OSError, ValueError):
+                        body = b""
+                raise HTTPError("", response.status, "", response.headers, BytesIO(body))
             with response:
                 yield response
                 complete = response.isclosed() and not response.will_close and response.length in (None, 0)

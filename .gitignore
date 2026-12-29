@@ -1,28 +1,39 @@
 # Local Archify backtest reports and browser review artifacts.
 /.archify/
+/last_primary_manifest.json
 
-# Strategy backtest output, including generated charts and trade ledgers.
-/strategy/*/**/results/
-/strategy/*/**/results-*/
-/strategy/*/**/output/
+# Strategy backtest outputs, including generated charts and trade ledgers.
+/strategy/**/results/
+/strategy/**/results-*/
+/strategy/**/output/
+/strategy/**/outputs/
+/strategy/**/reports/
+/strategy/**/.archify/
+/strategy/**/trade-ledger*.csv
+/strategy/**/*.archify.md
+/strategy/**/*.delivery.json
+/strategy/**/*.finalize*.json
 
-# Downloaded strategy market data and the metadata written by downloaders.
-/strategy/*/**/data/cache/
-/strategy/*/**/data/raw/
-/strategy/*/**/data/candles.csv
-/strategy/*/**/data/candles.csv.metadata.json
-/strategy/*/**/data/candles-*.csv
-/strategy/*/**/data/candles-*.csv.metadata.json
-/strategy/*/**/data/mark-price-*.csv
-/strategy/*/**/data/funding.csv
-/strategy/*/**/data/coverage.json
-/strategy/*/**/data/manifest.json
-/strategy/*/**/data/market-filters.json
-/strategy/*/**/data/*.raw.json
-/strategy/*/**/data/*.rest.json
+# Ignore market data and metadata, keeping download and aggregation code visible.
+/strategy/**/data/**/*
+!/strategy/**/data/**/
+!/strategy/**/data/**/*.py
+!/strategy/**/data/**/*.sh
+!/strategy/**/data/**/README.md
+/strategy/**/data/raw/
+/strategy/**/cache/
+/strategy/**/.cache/
+/strategy/**/*.npy
+/strategy/**/*.npz
+/strategy/**/*.parquet
+/strategy/**/*.sqlite*
+/strategy/**/*.log
 
 # Local strategy runtime files.
-/strategy/*/**/__pycache__/
-/strategy/*/**/.pytest_cache/
-/strategy/*/**/*.py[cod]
-/strategy/*/**/.DS_Store
+/strategy/**/__pycache__/
+/strategy/**/.pytest_cache/
+/strategy/**/.ruff_cache/
+/strategy/**/.mypy_cache/
+/strategy/**/.venv/
+/strategy/**/*.py[cod]
+/strategy/**/.DS_Store

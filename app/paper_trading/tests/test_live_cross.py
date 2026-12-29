@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from app.paper_trading.backend.binance_execution import ExchangeError
 from app.paper_trading.backend.engine import KELTNER_STRATEGY_ID
 from app.paper_trading.backend.live import LiveService
 from app.paper_trading.tests.test_live import CONFIG, CONTRACT, SYMBOL, mark_history
@@ -73,6 +74,22 @@ class LiveCrossTests(unittest.TestCase):
     def tick(self):
         with patch.object(self.service, "_load_signals", return_value=True):
             self.service.tick()
+
+    def test_definite_agreement_rejection_releases_order_and_does_not_replay(self):
+        identifier = self.create("CROSSED")
+        self.service.task_action(identifier, "start")
+        self.signal(identifier)
+        self.market.ioc.side_effect = ExchangeError("TradFi（代码 -4411）", code=-4411)
+        self.tick()
+        self.tick()
+        task = self.service.tasks[identifier]
+        self.assertEqual(task["control"], "running")
+        for key in ("signal", "trade", "order"):
+            self.assertIsNone(task.get(key))
+        self.market.ioc.assert_called_once()
+        self.market.query_order.assert_not_called()
+        events = self.service.detail(identifier)["events"]
+        self.assertEqual(sum(e["type"] == "rejected" and "-4411" in e["message"] for e in events), 1)
 
     def test_cross_entry_uses_shared_balance_for_available_margin_and_stop_headroom(self):
         identifier = self.create("CROSSED")

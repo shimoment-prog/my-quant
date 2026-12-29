@@ -4,3 +4,9 @@ __pycache__/
 /1h/*/cases/
 /1h/*/validation/
 /1h/*/results/
+
+# Reports generated alongside the run's request.json.
+/1h/*/audit.json
+/1h/*/comparison.csv
+/1h/*/comparison.html
+/1h/*/index.html

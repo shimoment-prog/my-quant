@@ -6,7 +6,7 @@ from getpass import getpass, GetPassWarning
 import sys
 import warnings
 
-from .binance_execution import BinanceExecution, ExchangeError
+from .binance_execution import BinanceExecution, ExchangeError, supports_execution
 
 
 MARGIN_MODES = {"isolated": ("ISOLATED", "逐仓"), "cross": ("CROSSED", "全仓")}
@@ -21,8 +21,8 @@ def check_account(exchange, symbol, *, side=None, margin_mode="isolated", auto_a
         raise ValueError("自动追加保证金只适用于逐仓")
     expected_mode, margin_label = MARGIN_MODES[margin_mode]
     contract = exchange.filters(symbol)
-    if (contract["status"], contract["marginAsset"], contract["contractType"]) != ("TRADING", "USDT", "PERPETUAL"):
-        raise ValueError("请选择正在交易的 USDT 永续合约")
+    if not supports_execution(contract, symbol):
+        raise ValueError("该环境的合约类型、交易状态或委托类型不满足执行要求")
 
     account = exchange.account()
     dual = exchange.position_mode()

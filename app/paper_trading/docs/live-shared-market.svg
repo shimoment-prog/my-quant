@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="728" viewBox="0 0 960 728" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">正式子账户与模拟盘如何共用生产行情</title>
+  <desc id="desc">生产 K 线仅订阅一次。正式任务保存的收盘数据单向传给模拟盘。模拟盘对独有的品种补订 K 线，按币种接收聚合成交，独立计算与撮合。测试环境全程隔离。</desc>
+  <style>
+    text {font-family:"PingFang SC","Microsoft YaHei",sans-serif;font-size:17px;fill:#374d63}
+    .title {font-size:24px;font-weight:650;fill:#142d46}
+    .head {font-size:20px;font-weight:600;fill:#163653}
+    .teal {fill:#006c62}
+    .blue {fill:#2156a5}
+    .white {fill:#fff}
+    .note {font-size:16px}
+  </style>
+  <defs>
+    <marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#627e97"/></marker>
+    <marker id="green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#00867c"/></marker>
+  </defs>
+  <rect x="1" y="1" width="958" height="726" rx="16" fill="#fff" stroke="#dbe4ec" stroke-width="2"/>
+  <text x="26" y="44" class="title">同一份生产行情，两套交易流程</text>
+  <text x="934" y="43" text-anchor="end">按合约和周期复用 K 线</text>
+  <g text-anchor="middle">
+    <rect x="26" y="70" width="624" height="92" rx="12" fill="#183752"/>
+    <text x="338" y="106" class="head white">币安生产环境 · 公开行情</text>
+    <text x="338" y="138" class="white">正式任务接收 K 线、盘口和标记价，按需通过 REST 补齐</text>
+    <rect x="680" y="70" width="254" height="92" rx="12" fill="#eaf2ff"/>
+    <text x="807" y="106" class="head blue">币安合约测试环境</text>
+    <text x="807" y="138">独立行情与接口额度</text>
+    <rect x="26" y="206" width="286" height="128" rx="12" fill="#fff3de"/>
+    <text x="169" y="241" class="head">正式子账户</text>
+    <text x="169" y="272">校验收盘并计算正式信号</text>
+    <text x="169" y="302">提交 K 线与策略检查点</text>
+    <rect x="364" y="206" width="286" height="128" rx="12" fill="#e5f6f3"/>
+    <text x="507" y="241" class="head teal">模拟盘行情队列</text>
+    <text x="507" y="272">盘中仅预览，收盘用已存数据</text>
+    <text x="507" y="302">补订独有周期与聚合成交</text>
+    <rect x="680" y="206" width="254" height="128" rx="12" fill="#eaf2ff"/>
+    <text x="807" y="241" class="head blue">合约测试账户</text>
+    <text x="807" y="272">独立计算信号和风控</text>
+    <text x="807" y="302">使用测试账户凭据</text>
+    <text x="169" y="376" class="note">独立核验资金与持仓</text>
+    <text x="507" y="376" class="note teal">按模拟任务独立计算</text>
+    <text x="807" y="376" class="note blue">独立对账</text>
+    <rect x="26" y="416" width="286" height="124" rx="12" fill="#fff3de"/>
+    <text x="169" y="450" class="head">正式交易</text>
+    <text x="169" y="481">经 REST 或下单 WS 发单</text>
+    <text x="169" y="511">核对实际成交与保护单</text>
+    <rect x="364" y="416" width="286" height="124" rx="12" fill="#e5f6f3"/>
+    <text x="507" y="450" class="head teal">本地模拟撮合</text>
+    <text x="507" y="481">按真实聚合成交判断触价</text>
+    <text x="507" y="511">每项任务独立记账</text>
+    <rect x="680" y="416" width="254" height="124" rx="12" fill="#eaf2ff"/>
+    <text x="807" y="450" class="head blue">测试委托</text>
+    <text x="807" y="481">只发往测试环境</text>
+    <text x="807" y="511">核对测试仓位与成交</text>
+    <rect x="26" y="572" width="908" height="130" rx="12" fill="#f1f5f9"/>
+    <text x="480" y="607" class="head">绿色箭头只传公开行情，账户、策略状态与委托分开保存</text>
+    <text x="480" y="641">新周期成交先到时，模拟任务最多等 2 秒。缺失或积压时，从账户检查点按时间顺序补算。</text>
+    <text x="480" y="672">正式交易无需等待模拟盘。合约测试账户不接收生产行情。</text>
+  </g>
+  <g stroke="#627e97" stroke-width="2.4" marker-end="url(#tip)" fill="none">
+    <path d="M169 162V202"/><path d="M507 162V202"/><path d="M807 162V202"/>
+    <path d="M169 334V352M169 386V412"/><path d="M507 334V352M507 386V412"/><path d="M807 334V352M807 386V412"/>
+  </g>
+  <path d="M312 270H360" stroke="#00867c" stroke-width="3" marker-end="url(#green)"/>
+  <path d="M665 70V540" stroke="#b6c7d8" stroke-dasharray="5 5"/>
+</svg>

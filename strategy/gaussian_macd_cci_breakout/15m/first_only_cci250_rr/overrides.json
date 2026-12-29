@@ -1,0 +1,6 @@
+{
+  "max_additions": 0,
+  "exit_rule": "cci_fixed_rr",
+  "exit_cci_limit": 250,
+  "reward_risk": [1, 1.5, 2]
+}

@@ -391,7 +391,11 @@
     }
     else if (connectionPause) notice = `<div class="notice warning">${esc(connection.status === 'recovering' && connection.message ? connection.message : '行情恢复中，正在校验历史成交与 K 线并补算账户。')}</div>`;
     else if (task.status === 'paused' && manualPause && !ending) notice = '<div class="notice">模拟已暂停：账户、持仓和策略计算保留在暂停位置，图表可继续查看行情。点击“恢复模拟”后，会补算暂停期间的交易、费用和账户变动，再接回实时模拟。</div>';
-    else if (connection.message || !['connected', 'live', 'ok', 'healthy', 'running'].includes(connection.status)) notice = `<div class="notice ${task.status === 'error' || connection.status === 'error' ? 'error' : 'warning'}">${esc(connection.message || '正在等待或恢复行情。')}</div>`;
+    else if (connection.message || !['connected', 'live', 'ok', 'healthy', 'running'].includes(connection.status)) {
+      const tone = task.status === 'error' || connection.status === 'error' ? 'error'
+        : connection.status === 'connected' && connection.source?.startsWith('production_') ? '' : 'warning';
+      notice = `<div class="notice ${tone}">${esc(connection.message || '正在等待或恢复行情。')}</div>`;
+    }
     if (task.recovery_in_progress) {
       const progress = task.replay_progress;
       notice += `<div class="notice gap-small">${progress ? `本轮已处理 ${number(progress.quotes, 0)} 笔聚合成交，目标 ${msDate(progress.target_ms)}。` : ''} ${task.replay_cursor_ms ? `账户已保存至 ${msDate(task.replay_cursor_ms)}。` : ''} 重新恢复时从已保存位置继续。结束和平仓按操作时间生效。</div>`;
@@ -833,6 +837,34 @@
     }
   }
 
+  function requestWeightSummary(quota) {
+    if (!quota) return '';
+    const format = value => Number.isInteger(value) ? value.toLocaleString('zh-CN') : '—';
+    const used = Number.isInteger(quota.exchange_used)
+      ? format(quota.exchange_used) + ' / ' + format(quota.exchange_limit) : '待回报';
+    const live = Number.isInteger(quota.exchange_remaining);
+    const reserve = quota.reserve ? ' · 保护与退出预留 ' + format(quota.reserve) : '';
+    const paper = quota.paper_used ? '（含模拟行情 ' + format(quota.paper_used) + '）' : '';
+    const warning = quota.cooldown_until_ms || quota.retry_at_ms;
+    const reason = quota.cooldown_until_ms
+      ? (quota.status === 418 ? 'HTTP 418 · IP 暂时封禁' : quota.status === 429 ? 'HTTP 429 · 请求限流' : '请求冷却中')
+      : '对账未完成';
+    const speed = quota.factor > 1 ? ' · 普通巡检间隔 ×' + format(quota.factor) : '';
+    return `<div class="live-weight tabular">
+      <p>币安 IP 权重 / 分钟 · ${used}${live ? ' · 余 ' + format(quota.exchange_remaining) : ''}
+        ${quota.observed_ms ? ' · ' + (live ? '更新于 ' : '上次回报 ') + esc(msDate(quota.observed_ms)) : ''}</p>
+      <p>本地近 60 秒 · ${format(quota.used)} / ${format(quota.capacity)}${paper} · 普通可用 ${format(quota.regular_available)}${reserve}${speed}</p>
+      ${warning ? `<p class="warning-text">${reason} · <span data-retry-at="${Number(warning)}"></span> · 预计 ${esc(fullDate(warning))} 重新核对</p>` : ''}
+    </div>`;
+  }
+
+  function updateRetryClock(now) {
+    const node = document.querySelector('#live-account [data-retry-at]');
+    if (!node) return;
+    const seconds = Math.ceil((Number(node.dataset.retryAt) - now) / 1000);
+    node.textContent = seconds > 0 ? '剩余 ' + seconds + ' 秒' : '等待对账结果';
+  }
+
   function renderLive() {
     const accountPane = document.getElementById('live-account');
     if (!accountPane || state.view !== 'live') return;
@@ -852,10 +884,17 @@
     let connection = '执行服务已启用';
     if (!overview.configured) connection = '等待服务端配置子账户凭据';
     else if (!overview.enabled) connection = '执行服务当前停用';
+    else if (overview.execution_health?.stalled) connection = '交易执行停顿 · 暂停新开仓';
+    else if (overview.request_weight?.cooldown_until_ms) connection = '限流冷却中 · 暂停新开仓';
     else if (overview.paused) connection = '全账户暂停开仓';
     else if (overview.connected === false) connection = overview.message || '等待币安连接';
     const [apiStatus, apiTone] = connectionStatuses[connectionInfo()?.status] || [];
     const streams = overview.market_streams;
+    const production = overview.environment === 'production' && overview.production_market;
+    const sharedSummary = production && production.shared.length + production.extra.length
+      ? '模拟盘复用 ' + production.shared.length + ' 组 K 线' +
+        (production.extra.length ? ' · 补充订阅 ' + production.extra.join('、') : '') +
+        ' · 聚合成交 ' + production.trade_streams + ' 路' : '';
     const transport = overview.entry_transport;
     const auto = transport?.mode === 'auto';
     const transportState = {
@@ -886,6 +925,12 @@
     let reconciliationTone = '';
     if (overview.shutting_down) {
       reconciliationStatus = '执行服务正在停止';
+    } else if (overview.execution_health?.stalled) {
+      reconciliationStatus = '执行心跳已停顿 ' + overview.execution_health.age_seconds + ' 秒，仓位和保护单待重新核对';
+      reconciliationTone = 'warning-text';
+    } else if (overview.request_weight?.cooldown_until_ms || overview.request_weight?.retry_at_ms) {
+      reconciliationStatus = hasReconciled ? '等待重新核对 · 当前显示上次成功的数据' : '等待首次成功对账';
+      reconciliationTone = 'warning-text';
     } else if (overview.connected === false) {
       reconciliationStatus = overview.reconciling ? '对账失败，正在重试' : '对账失败';
       if (hasReconciled) reconciliationStatus += ' · 当前显示上次成功的数据';
@@ -901,7 +946,9 @@
           ${demoRestRoute ? `<p>REST · ${esc(demoRestRoute)}</p>` : ''}
           ${transport ? `<p>开仓通道 · <span class="${transport.state === 'auth_failed' ? 'warning-text' : ''}">${esc(entryChannel)}</span></p>` : ''}
           ${marketSummary ? `<p>${esc(marketSummary)}</p>` : ''}
+          ${sharedSummary ? `<p title="${esc(production.shared.join('、'))}">${esc(sharedSummary)}</p>` : ''}
           ${accountStreamLabel ? `<p>账户推送 · <span class="${accountStream.state === 'fallback' ? 'warning-text' : ''}">${accountStreamLabel}</span>${accountStream.last_event_ms ? ` · 最近事件 ${msDate(accountStream.last_event_ms)}` : ''}</p>` : ''}
+          ${requestWeightSummary(overview.request_weight)}
           <p>币安最近成功对账 · <time class="tabular">${reconciliationTime}</time>${reconciliationStatus ?
             ` · <span class="${reconciliationTone}">${reconciliationStatus}</span>` : ''}</p>
         </div>
@@ -924,6 +971,7 @@
       </div>
       <p class="subtitle">持仓模式 ${positionMode}${overview.supports_position_mode ? `（风控要求 · ${expectedMode}）` : ''} · 账户总敞口上限 ${number(limits.max_notional)} USDT · 单日亏损上限 ${number(limits.daily_loss)} USDT</p>
       ${overview.tasks?.length ? '' : '<p class="notice gap">在已验证的 1 小时双肯特纳 + DMI 模拟任务中选择「部署到实盘」。</p>'}`);
+    updateRetryClock(Date.now());
     const task = visibleLiveTasks(live).find(item => item.id === live.taskId);
     renderLiveTask(task, limitsReady);
   }
@@ -971,6 +1019,9 @@
     );
     const taskMessage = legacyPositionBlock ? '恢复自动管理后将重新核对币安的保证金模式' : task.message;
     const message = showBlockers ? `启动或恢复任务前请${blockers.join('，并')}` : taskMessage;
+    const silverSetup = task.symbol === 'XAGUSDT' && state.liveEnvironment === 'production'
+      && live.detail?.task?.id === task.id && live.detail.trades?.length === 0
+      && !task.has_open_trade && !position && !['stopped', 'archived'].includes(control);
     const source = state.tasks.find(item => item.id === task.source_task_id);
     const strategy = task.strategy || taskStrategy(source);
     liveSetMarkup(document.getElementById('live-task-summary'), `
@@ -987,6 +1038,8 @@
       </div>
       ${strategy.id === KELTNER_DMI_STRATEGY && strategy.params ? `<p class="subtitle">${esc(codeRuleSummary(strategy))}</p>` : ''}
       ${message ? `<p class="notice gap-small${showBlockers ? ' warning' : ''}">${esc(message)}</p>` : ''}
+      ${silverSetup ? `<p class="notice gap-small">首次交易白银前，请在对应的正式子账户核对 TradFi-Perps 协议。
+        若币安拒单码为 -4411，请查看 <a href="https://www.binance.com/zh-CN/futures/XAGUSDT" target="_blank" rel="noopener noreferrer">白银永续合约页面</a> 的协议提示。运行中的任务仅等待新信号。</p>` : ''}
       <div class="detail-grid">
         ${detailItem('保证金模式', liveMarginModes[marginMode] || '—')}
         ${marginMode === 'ISOLATED' ? detailItem('自动追加保证金', config.auto_add_margin === true ? '开启' : '关闭') : ''}
@@ -995,14 +1048,16 @@
         ${detailItem('开仓价格容忍度', basisPoints(config.entry_tolerance_bps ?? 0))}
         ${detailItem('最大允许滑点', basisPoints(config.slippage_bps))}
         ${detailItem('单笔计划亏损上限 · USDT', number(config.max_loss))}
+        ${live.overview.new_entry_triggers?.target === 'CONTRACT_PRICE' ? detailItem('新开仓触发依据', '止盈按最新成交价，止损按标记价') : ''}
         ${detailItem('任务更新时间', fullDate(task.updated_ms))}
       </div>
       ${position ? `<div class="live-trade-summary gap">
-        <div class="row"><h3>当前持仓</h3><span class="${position.protected ? 'positive' : 'warning-text'}">${position.protected ? '止损已确认' : '待核对保护单'}</span></div>
+        <div class="row"><h3>当前持仓</h3><span class="${position.protection_pair_active ? 'positive' : 'warning-text'}">${position.protection_pair_active ? '止盈止损已确认' : position.protected ? '止损已确认，止盈待核对' : '待核对保护单'}</span></div>
         <div class="detail-grid">
           ${detailItem('方向', liveSide(position.side))}${detailItem('数量', price(position.quantity))}${detailItem('实际入场均价', price(position.entry_price))}
           ${detailItem('标记价格', price(position.mark_price))}${detailItem(position.estimated ? '浮动盈亏估算 · USDT' : '浮动盈亏 · USDT', signed(position.unrealized_pnl), pnlClass(position.unrealized_pnl))}
-          ${detailItem('预计强平价', price(position.liquidation_price))}${detailItem('止损', price(position.stop))}${detailItem('止盈', price(position.target))}
+          ${detailItem('预计强平价', price(position.liquidation_price))}${detailItem('止损 · 标记价', price(position.stop))}
+          ${detailItem(position.target_working_type === 'CONTRACT_PRICE' ? '止盈 · 最新成交价' : position.target_working_type === 'MARK_PRICE' ? '止盈 · 标记价' : '止盈', price(position.target))}
         </div>
       </div>` : ''}
       ${signal ? `<div class="live-trade-summary gap">
@@ -1112,7 +1167,8 @@
       return `<tr>
       <td>${liveSide(trade.side)}</td><td>${fullDate(trade.entry_time_ms)}</td>
       <td>${price(trade.entry_reference)}</td><td>${price(trade.entry_fill)}</td><td>${price(trade.quantity)}</td>
-      <td>${price(trade.initial_stop ?? trade.stop)}</td><td>${price(trade.target)}</td>
+      <td>${price(trade.initial_stop ?? trade.stop)}<span class="table-subtext">标记价</span></td>
+      <td>${price(trade.target)}<span class="table-subtext">${trade.target_working_type === 'CONTRACT_PRICE' ? '最新成交价' : '标记价'}</span></td>
       <td>${fullDate(trade.exit_time_ms)}</td><td>${price(trade.exit_fill)}</td>
       ${liveTradeAmounts(trade)}</tr>`;
     }).join('');
@@ -1184,9 +1240,11 @@
       const connection = event.type === 'connection' ? event.data : null;
       const badge = connection && liveConnectionBadges.get(connection.severity);
       const summary = connection ? liveConnectionSummary(connection) : entryTimingSummary(event.data);
+      const message = event.type === 'rejected' && event.message?.startsWith('币安请求失败（代码 -4411）')
+        ? event.message.replace('币安请求失败', '币安要求当前账户签署 TradFi 永续合约协议') : event.message;
       return `<article class="log-item"><time>${fullDate(event.time_ms)}</time>
         <span class="log-type">${badge || esc(event.type)}</span>
-        <p>${esc(event.message)}${summary ? `<br><span class="muted">${esc(summary)}</span>` : ''}</p></article>`;
+        <p>${esc(message)}${summary ? `<br><span class="muted">${esc(summary)}</span>` : ''}</p></article>`;
     }).join('');
     liveSetMarkup(document.getElementById('live-event-list'), `<h3>执行事件</h3>${rows ?
       `<div class="log-list gap-small">${rows}</div>` : '<p class="notice gap-small">暂无执行事件。</p>'}`);
@@ -2713,6 +2771,7 @@
   let lastTaskPoll = 0, lastListPoll = 0, lastLivePoll = 0;
   setInterval(() => {
     const now = Date.now(), slow = document.hidden;
+    if (!slow && state.view === 'live') updateRetryClock(now);
     if (now - lastTaskPoll >= (slow ? 10000 : 1000)) { lastTaskPoll = now; loadTask(); }
     if (state.bootstrap && now - lastListPoll >= (slow ? 15000 : 3000)) { lastListPoll = now; refreshTaskList(); }
     if (state.view === 'live' && now - lastLivePoll >= (slow ? 15000 : 4000)) { lastLivePoll = now; loadLive(); }

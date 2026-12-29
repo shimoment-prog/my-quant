@@ -113,9 +113,9 @@ class LiveExecutionTests(unittest.TestCase):
         with patch.object(self.service, "_load_signals", return_value=True):
             self.service.tick()
 
-    def remember_protection(self, symbol, side, quantity, trigger, kind, identifier):
+    def remember_protection(self, symbol, side, quantity, trigger, kind, identifier, *, working_type):
         record = {"clientAlgoId": identifier, "algoStatus": "NEW", "side": side, "orderType": kind,
-                  "workingType": "MARK_PRICE", "closePosition": True, "triggerPrice": str(trigger)}
+                  "workingType": working_type, "closePosition": True, "triggerPrice": str(trigger)}
         self.algos[identifier] = record
         return record
 
@@ -489,6 +489,7 @@ class LiveExecutionTests(unittest.TestCase):
         self.tick()
         entry_client_id = self.market.ioc.call_args.args[-1]
         self.assertEqual(self.service.tasks[self.task_id]["order"]["id"], entry_client_id)
+        self.assertEqual(self.service.tasks[self.task_id]["order"]["target_working_type"], "CONTRACT_PRICE")
         self.close_service()
         self.open_service()
 
@@ -503,6 +504,9 @@ class LiveExecutionTests(unittest.TestCase):
         trade, = detail["trades"]
         self.assertEqual((trade["quantity"], trade["entry_fill"]), (0.25, 99))
         self.assertEqual((trade["stop"], trade["target"]), (95, 105))
+        self.assertEqual(trade["target_working_type"], "CONTRACT_PRICE")
+        self.assertEqual(self.algos[trade["target_id"]]["workingType"], "CONTRACT_PRICE")
+        self.assertEqual(self.algos[trade["stop_id"]]["workingType"], "MARK_PRICE")
         self.assertEqual([call.args[4] for call in self.market.protect.call_args_list],
                          ["STOP_MARKET", "TAKE_PROFIT_MARKET"])
 
@@ -511,16 +515,69 @@ class LiveExecutionTests(unittest.TestCase):
         self.assertEqual(self.market.protect.call_count, 2)
         self.market.ioc.assert_called_once()
 
+    def test_existing_mark_price_pair_is_not_replaced_on_restart(self):
+        task = self.open_protected_trade()
+        trade = task["trade"]
+        trade.pop("target_working_type")
+        self.algos[trade["target_id"]]["workingType"] = "MARK_PRICE"
+        self.service._save(task)
+        self.close_service()
+        self.open_service()
+        self.now += 90_000
+        self.tick()
+        detail = self.service.detail(self.task_id)
+        self.assertTrue(detail["trades"][0]["protection_pair_active"])
+        self.assertEqual(detail["task"]["position"]["target_working_type"], "MARK_PRICE")
+        self.assertEqual(detail["task"]["status"], "running")
+        self.assertEqual(self.market.protect.call_count, 2)
+        self.market.cancel_algo.assert_not_called()
+        self.market.reduce_market.assert_not_called()
+
+    def test_legacy_pending_ioc_retains_mark_target_after_restart(self):
+        self.market.ioc.side_effect = ExchangeError("响应丢失", uncertain=True)
+        self.tick()
+        task = self.service.tasks[self.task_id]
+        task["order"].pop("target_working_type")
+        self.service._save(task)
+        self.close_service()
+        self.open_service()
+        self.position_amount = "0.25"
+        self.market.query_order.return_value = {
+            "status": "FILLED", "executedQty": "0.25", "avgPrice": "99", "orderId": 43, "updateTime": self.now,
+        }
+        self.tick()
+        self.assertEqual([call.kwargs["working_type"] for call in self.market.protect.call_args_list],
+                         ["MARK_PRICE", "MARK_PRICE"])
+        self.assertTrue(self.service.tasks[self.task_id]["trade"]["protection_pair_active"])
+        self.market.ioc.assert_called_once()
+
+    def test_wrong_trigger_source_blocks_without_replacing_protection(self):
+        trade = self.open_protected_trade()["trade"]
+        target = self.algos[trade["target_id"]]
+        stop = self.algos[trade["stop_id"]]
+        self.assertFalse(self.service._matching_protection(
+            {**stop, "workingType": "CONTRACT_PRICE"}, trade, "STOP_MARKET", trade["stop"]))
+        self.assertFalse(self.service._matching_protection(
+            {**target, "workingType": None}, trade, "TAKE_PROFIT_MARKET", trade["target"]))
+        target["workingType"] = "MARK_PRICE"
+        self.tick()
+        detail = self.service.detail(self.task_id)
+        self.assertEqual(detail["task"]["status"], "blocked")
+        self.assertTrue(detail["task"]["position"]["protected"])
+        self.assertFalse(detail["task"]["position"]["protection_pair_active"])
+        self.assertEqual(self.market.protect.call_count, 2)
+        self.market.cancel_algo.assert_not_called()
+
     def test_exit_reconciliation_clears_protection_and_books_once(self):
         def filled_entry(*args):
             self.position_amount = "0.25"
             return {"status": "EXPIRED", "executedQty": "0.25", "avgPrice": "99.00",
                     "orderId": 44, "updateTime": self.now}
 
-        def protect_stop_only(symbol, side, quantity, trigger, kind, identifier):
+        def protect_stop_only(symbol, side, quantity, trigger, kind, identifier, *, working_type):
             if kind == "TAKE_PROFIT_MARKET":
                 raise ExchangeError("止盈提交失败")
-            return self.remember_protection(symbol, side, quantity, trigger, kind, identifier)
+            return self.remember_protection(symbol, side, quantity, trigger, kind, identifier, working_type=working_type)
 
         def pending_notifications():
             return [row["type"] for row in self.service.db.execute(
@@ -612,6 +669,7 @@ class LiveExecutionTests(unittest.TestCase):
             "成交数量：0.25 ETH",
             "止盈触发价：105.00 距离开仓 6.06% 预计盈利 1.50U",
             "止损触发价：95.00 距离开仓 4.04% 预计亏损 1.00U",
+            "触发依据：止盈按最新成交价，止损按标记价",
             "保护单：🟡 待确认",
             "",
             "开仓保证金设置：100.00 USDT",

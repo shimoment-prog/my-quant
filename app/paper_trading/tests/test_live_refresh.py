@@ -157,6 +157,21 @@ class ScheduledRefreshTests(unittest.TestCase):
         self.assertEqual(self.market.income.call_count, 3)
         self.market.income.assert_called_with(midnight)
 
+    def test_streaming_avoids_duplicate_account_warmup(self):
+        self.task["signal"] = None
+        self.case.now = self.live._day_start(self.case.now) + 3600000 - 16000
+        original = self.live.user_feed.drain
+        with patch.object(self.live.user_feed, "drain", side_effect=lambda: (True, original()[1])):
+            self.tick()
+            self.market.reset_mock()
+            self.tick(1000)
+            for read in (self.market.account, self.market.income, self.market.position_mode):
+                read.assert_not_called()
+            self.tick(14000)
+            for read in (self.market.account, self.market.income, self.market.position_mode):
+                read.assert_called_once()
+            self.market.ioc.assert_not_called()
+
     def test_worse_quotes_wait_without_polling_account_and_better_quote_rechecks_everything(self):
         self.case.set_book("101")
         self.tick()
@@ -182,6 +197,9 @@ class ScheduledRefreshTests(unittest.TestCase):
         self.market.position_mode.return_value = False
         self.market.income.return_value = [{"incomeType": "REALIZED_PNL", "asset": "USDT", "income": "-510"}]
         self.tick(1000)
+        self.assertFalse(self.live.connected)
+        self.market.ioc.assert_not_called()
+        self.tick(2000)
         self.market.ioc.assert_not_called()
         self.assertIsNone(self.task.get("signal"))
         self.assertEqual(self.live.snapshot()["account"]["daily_pnl"], -510)
@@ -207,4 +225,6 @@ class ScheduledRefreshTests(unittest.TestCase):
             self.assertEqual(position["unrealized_pnl"], 0.75)
             mark.assert_called_with(fixtures.SYMBOL, original["checked_ms"])
             self.assertEqual(self.task["position"], original)
-        self.assertEqual(self.live.snapshot()["tasks"][0]["position"], original)
+        restored = self.live.snapshot()["tasks"][0]["position"]
+        self.assertEqual(restored, dict(original, target_working_type="CONTRACT_PRICE", protection_pair_active=True))
+        self.assertEqual(self.task["position"], original)

@@ -218,7 +218,7 @@ class SharedReadTests(TestCase):
         client = BinanceExecution("test-key", "test-secret", opener=opener)
         allowed = threading.Event()
         allowed.set()
-        with patch(MODULE + "._REQUEST_WEIGHT_BUDGET.acquire", side_effect=lambda *a, **kw: allowed.clear()):
+        with patch(MODULE + ".request_limits.DEMO.acquire", side_effect=lambda *a, **kw: allowed.clear()):
             with self.assertRaises(ExchangeRequestCancelled):
                 client.ioc("ETHUSDT", "BUY", 1, 100, "entry", before_send=allowed.is_set)
         self.assertEqual(len(opener.requests), 0)

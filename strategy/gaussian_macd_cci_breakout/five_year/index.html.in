@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ETHUSDT · 高斯突破五年复核</title>
+<style>
+:root{color-scheme:light dark;--bg:#f2f6f8;--ink:#13283d;--paper:#fff;--muted:#51667b;--pos:#007859;--neg:#b73744;--line:#dbe4eb;--link:#225cad;--hover:#f1f7fe}
+@media(prefers-color-scheme:dark){:root{--bg:#0d1725;--ink:#edf3fb;--paper:#142439;--muted:#aec0d2;--pos:#55dfad;--neg:#ff9b9d;--line:#304258;--link:#87bdff;--hover:#1a304c}}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:var(--bg);font:14px/1.6 system-ui,"PingFang SC",sans-serif;font-variant-numeric:tabular-nums}main{width:min(1390px,96%);margin:auto;padding:24px 0 50px}h1,h2,p{margin:0}h1{font-size:27px;letter-spacing:-.7px}h2{font-size:18px}a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}p,small{color:var(--muted);font-size:13px}
+header,.row,nav,#legend{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}nav{justify-content:flex-start}
+section,.box,details{border:1px solid var(--line);border-radius:12px;background:var(--paper);margin-top:16px;padding:18px 20px}
+button,nav a{padding:6px 12px;border:1px solid var(--line);border-radius:7px;font:inherit;color:var(--ink);background:var(--paper);cursor:pointer}button.on,nav a:first-child{background:#155493;border-color:#155493;color:#fff}button:hover{border-color:var(--link)}
+.scroll{overflow:auto}table{border-spacing:0;border-collapse:separate;width:100%;white-space:nowrap;text-align:right;margin:9px 0}td,th{padding:9px 10px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500;font-size:13px}th:first-child,td:first-child{position:sticky;left:0;text-align:left;background:var(--paper);padding-left:0}tr:hover td{background:var(--hover)}td:last-child,th:last-child{padding-right:0}tbody tr:last-child td{border:none}
+i{display:inline-block;border-radius:20px;width:10px;height:10px;margin-right:6px}b{font-weight:620}.up{color:var(--pos)}.down{color:var(--neg)}
+#legend{justify-content:flex-start;gap:22px;margin:12px 0 2px}#legend label{cursor:pointer}#legend input{margin-right:7px}#chart{width:100%;height:300px;position:relative;touch-action:pan-y}canvas{width:100%;height:100%;display:block;cursor:crosshair}
+#pop{position:absolute;z-index:2;min-width:158px;top:10px;border:1px solid var(--line);background:var(--paper);padding:10px 13px;box-shadow:0 5px 16px #101c3422;border-radius:8px;pointer-events:none}#pop div{display:flex;justify-content:space-between;gap:16px}
+#insight{border-left:3px solid var(--link);padding-left:12px;color:var(--ink);margin-top:12px;font-size:14px}
+summary{cursor:pointer;font-weight:600}details p{margin-top:10px}#range{display:flex;align-items:center;gap:6px;font-size:13px}
+@media(max-width:720px){main{width:94%;padding-top:16px}h1{font-size:22px}section,details{padding:13px}#legend{gap:9px}#chart{height:255px}th,td{padding:8px}nav a,button{padding:5px 8px}}
+</style></head><body><main>
+<header><div><small>币安 ETHUSDT 永续　/　2021.12.22 — 2026.12.22　/　北京时间</small><h1>高斯通道 × MACD 4C × CCI · 五年复核</h1></div>
+<nav><a href="report.html">研究结论 ↗</a><a href="summary.csv" download>汇总 CSV</a><a id="ledger" href="trade-ledger.csv" download>逐笔 CSV</a></nav></header>
+<section>
+<div class="row"><h2>原五组参数的表现</h2><div><button id="full" class="on">含加码</button> <button id="base">仅首单</button></div></div>
+<p id="insight"></p><div class="scroll"><table id="top"></table></div>
+<p>每组本金 10,000 USDT，每笔保证金 400 USDT，杠杆 10 倍。止损距离包含下限，严格小于 8%。净额含未平仓浮盈亏，胜率按已平仓净盈亏。点击组号查看含加码的逐笔 K 线和两套账户的明细。</p>
+</section>
+<section>
+<div class="row"><h2>账户资金变化 <small>· USDT</small></h2><div id="range"><button data-k="0" class="on">五年</button><button data-k="1">前四年</button><button data-k="2">选参年</button></div></div>
+<div id="legend"></div><div id="chart"><canvas aria-label="五组账户每日权益曲线"></canvas><aside id="pop" hidden></aside></div>
+<p>每日北京时间 00:00 的账户权益。移动光标查看金额，勾选组号对比。竖虚线标出上次选参区间的起点。</p>
+</section>
+<section><div class="row"><h2>逐年净盈亏 <small>· USDT</small></h2><a href="annual.csv" download>分年明细 CSV</a></div>
+<div class="scroll"><table id="years"></table></div>
+<p>每年从 12 月 22 日 00:00 起算，年末持仓延续到下一年。最后一年用于筛选这五组，前四年用于回看更早行情。逐年金额按未四舍五入的权益差计算。</p></section>
+<section><h2>加码的贡献与成本 <small>· USDT</small></h2>
+<div class="scroll"><table id="impact"></table></div>
+<p>加码增量取两次独立回测的期末权益之差。加码会占用后续开仓机会。表中多空净额、手续费与资金费均只统计含加码的已平仓交易，资金费为负表示净收到。</p></section>
+<details><summary>策略规则、数据和成交假设</summary>
+<p>高斯通道倍数 1.414。多单要求中轨上升、阳线收在上轨外，DIF 大于零并上升，CCI 20 在 (0, 200] 内并上升。空单反向。DIF 取 EMA12 减 EMA26。顺向 DI 差为做多时 +DI 减 −DI，做空相反，DMI 和 ADX 周期均为 14。</p>
+<p>关键 K 收盘为参考价，首单止损固定在中轨，后续交易止损固定在同侧外轨。趋势延续时，平仓后先出现同向 CCI 极值，再等下一根关键 K，最多再入场三次，同一时间只持一笔。</p>
+<p>币安 15 分钟成交和标记价各 175,296 根，另预热 14 天，按时间合成 30 分钟与 1 小时。手续费单边 0.05%，进场与止损各计 2 个基点不利滑点，止盈按目标价成交。5,478 个时点使用历史资金费率，早期 2,036 个结算标记价用同一时点的 15 分钟标记价开盘价估算。</p>
+<p>同根双触发用 1 分钟成交 K 线复核，仍无法辨别时止损优先。最大回撤按各自周期收盘标记价权益计算。未模拟盘口深度、实际延迟或交易所强平，8% 上限不保证不会强平。历史结果不能代表未来收益。</p>
+</details></main>
+<script>
+const rows=__DATA__, colors=['#287ae5','#009980','#b57b14','#cc5065','#9365de'];
+const $=s=>document.getElementById(s),fmt=v=>v.toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2}),pct=v=>fmt(v)+'%',cash=v=>'<b class="'+(v>=0?'up':'down')+'">'+(v>0?'+':'')+fmt(v)+'</b>';
+const marker=i=>'<i style="background:'+colors[i]+'"></i>',url=r=>'cases/'+r.id+'/results/review/',title=(r,i)=>'<a href="'+url(r)+'review.html">'+marker(i)+'第 '+r.id+' 组 ↗</a>';
+const table=(id,head,fn)=>$(id).innerHTML='<thead><tr>'+head.split('|').map(h=>'<th>'+h+'</th>').join('')+'</tr></thead><tbody>'+rows.map((r,i)=>'<tr>'+[title(r,i),...fn(r,r[mode])].map(s=>'<td>'+s+'</td>').join('')+'</tr>').join('')+'</tbody>';
+let mode='main',period=0;
+function update(key){
+ mode=key;let main=key==='main',file=main?'trade-ledger.csv':'trade-ledger-base.csv';
+ $('ledger').href=file;
+ $('full').classList.toggle('on',main);$('base').classList.toggle('on',!main);
+ let leading=[...rows].sort((a,b)=>b[key].net-a[key].net)[0];
+ $('insight').innerHTML='五年盈利 '+rows.filter(r=>r[key].net>0).length+' 组，前四年盈利 '+rows.filter(r=>r[key].early.net>0).length+' 组。第 '+leading.id+' 组五年净额最高，为 '+cash(leading[key].net)+' USDT，最大回撤 '+pct(leading[key].max_drawdown_pct)+'。';
+ table('top','组别|K 线 · 周期 / 极点|目标|DI 差 ≥|ADX &gt;|止损 ≥|平仓|胜率|净盈亏|最大回撤|连赢 / 连亏|明细',(r,m)=>{
+ let c=r.config;return [c.interval+' · '+c.gaussian_period+' / '+c.gaussian_poles,c.reward_risk+'R',c.di_min,c.adx_min,c.min_stop_pct+'%',m.trades,pct(m.win_rate_pct),cash(m.net),pct(m.max_drawdown_pct),m.win_streak+' / '+m.loss_streak,'<a href="'+url(r)+file+'" download>CSV</a>']});
+ table('years','组别|2021–22|2022–23|2023–24|2024–25|2025–26 · 选参年|前四年合计|盈利年数',(r,m)=>[...m.years.map(y=>cash(y.net)),cash(m.early.net),m.years.filter(y=>y.net>0).length+' / 5']);
+ table('impact','组别|含加码|仅首单|加码增量|含加码多单|含加码空单|手续费|净付资金费',r=>{let m=r.main;return[cash(m.net),cash(r.base.net),cash(m.net-r.base.net),cash(m.by_side.long.net_pnl),cash(m.by_side.short.net_pnl),fmt(m.fees),fmt(m.funding_paid_net)]});
+ draw()
+}
+const cv=document.querySelector('canvas'),pop=$('pop'), legend=$('legend');
+legend.innerHTML=rows.map((r,i)=>'<label><input type="checkbox" checked style="accent-color:'+colors[i]+'">'+marker(i)+'第 '+r.id+' 组</label>').join('');
+const dt=d=>new Date(Date.UTC(2021,11,22)+d*86400000).toISOString().slice(0,10);
+const active=()=>rows.map((r,i)=>i).filter(i=>legend.querySelectorAll('input')[i].checked);
+function draw(pointer){
+ let a=active(),start=period===2?1461:0,end=period===1?1461:1826,w=cv.clientWidth,h=cv.clientHeight,dpr=window.devicePixelRatio||1;
+ cv.width=w*dpr;cv.height=h*dpr;
+ let g=cv.getContext('2d');g.scale(dpr,dpr);pop.hidden=true;
+ let style=getComputedStyle(document.body),left=59,right=w-25;
+ g.font='12px system-ui';g.fillStyle=style.getPropertyValue('--muted');
+ const values=i=>rows[i][mode].daily;
+ const v=a.flatMap(i=>values(i).slice(start,end+1)),lo=Math.floor(Math.min(...v,10000)/500)*500,hi=Math.ceil(Math.max(...v,10000)/500)*500;
+ const x=j=>left+(right-left)*(j-start)/(end-start),y=p=>h-30-(p-lo)*(h-45)/(hi-lo||1);
+ function line(x1,y1,x2,y2,color,dashed=false){g.strokeStyle=style.getPropertyValue(color);g.setLineDash(dashed?[4,4]:[]);g.beginPath();g.moveTo(x1,y1);g.lineTo(x2,y2);g.stroke();g.setLineDash([])}
+ let step=Math.max(500,Math.ceil((hi-lo)/3500)*500);
+ g.textAlign='right';
+ for(let n=Math.ceil(lo/step)*step;n<=hi;n+=step){line(left,y(n),right,y(n),'--line');g.fillText(n.toLocaleString(),left-10,y(n)+4)}
+ line(left,y(10000),right,y(10000),'--muted',true);
+ g.textAlign='center';
+ let ticks=period===2?[1461,1551,1643,1735,1826]:[0,365,730,1096,1461,1826].filter(i=>i<=end);
+ ticks.forEach((j,i)=>{if(w<495&&i%2&&i!==ticks.length-1)return;g.fillText(dt(j).slice(0,7).replace('-','.'),x(j),h-7)});
+ if(!period)line(x(1461),15,x(1461),h-30,'--muted',true);
+ for(let i of a){g.strokeStyle=colors[i];g.lineWidth=1.55;g.beginPath();for(let j=start;j<=end;j++)g.lineTo(x(j),y(values(i)[j]));g.stroke()}
+ if(pointer===undefined||!a.length)return;
+ let j=Math.max(start,Math.min(end,start+Math.round((pointer-left)*(end-start)/(right-left))));
+ line(x(j),10,x(j),h-30,'--ink',true);
+ pop.innerHTML='<b>'+dt(j)+' · 00:00</b>'+a.map(i=>'<div><span>'+marker(i)+rows[i].id+'</span><strong>'+fmt(values(i)[j])+'</strong></div>').join('');
+ pop.hidden=false;pop.style.left=Math.max(0,Math.min(w-pop.offsetWidth,x(j)+(x(j)<w/2?10:-pop.offsetWidth-10)))+'px'
+}
+legend.onchange=e=>{if(!active().length)e.target.checked=true;draw()};
+cv.onpointermove=e=>draw(e.clientX-cv.getBoundingClientRect().left);
+cv.onpointerleave=()=>draw();window.onresize=()=>draw();
+document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{period=+b.dataset.k;document.querySelectorAll('[data-k]').forEach(n=>n.classList.toggle('on',b===n));draw()});
+$('full').onclick=()=>update('main');$('base').onclick=()=>update('base');update('main');
+</script></body></html>

@@ -96,9 +96,9 @@ class LiveHedgeTests(unittest.TestCase):
                                 "positionSide": position_side, "qty": "0.25", "price": price,
                                 "realizedPnl": pnl, "commission": "0.10", "commissionAsset": "USDT"})
 
-    def save_protection(self, symbol, side, quantity, trigger, kind, identifier, *, position_side):
+    def save_protection(self, symbol, side, quantity, trigger, kind, identifier, *, position_side, working_type):
         record = {"symbol": symbol, "clientAlgoId": identifier, "algoStatus": "NEW", "side": side,
-                  "positionSide": position_side, "orderType": kind, "workingType": "MARK_PRICE",
+                  "positionSide": position_side, "orderType": kind, "workingType": working_type,
                   "closePosition": True, "triggerPrice": str(trigger)}
         self.algos[identifier] = record
         return record
@@ -134,6 +134,9 @@ class LiveHedgeTests(unittest.TestCase):
         })
         long_open, = self.service.detail(long_id)["trades"]
         short_open, = self.service.detail(short_id)["trades"]
+        for trade in (long_open, short_open):
+            self.assertEqual(self.algos[trade["target_id"]]["workingType"], "CONTRACT_PRICE")
+            self.assertEqual(self.algos[trade["stop_id"]]["workingType"], "MARK_PRICE")
         self.assertNotEqual(long_open["id"], short_open["id"])
         self.assertTrue(self.service.detail(long_id)["task"]["position"]["protected"])
         self.assertTrue(self.service.detail(short_id)["task"]["position"]["protected"])

@@ -31,6 +31,26 @@ class LivePreflightTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "账户须使用双向持仓"):
             check_account(self.exchange, "ETHUSDT", side="short")
 
+    def test_commodity_requires_silver_and_supported_execution_and_protection(self):
+        self.exchange.position_mode.return_value = False
+        silver = {"symbol": "XAGUSDT", "baseAsset": "XAG", "status": "TRADING", "quoteAsset": "USDT",
+                  "marginAsset": "USDT", "contractType": "TRADIFI_PERPETUAL", "underlyingType": "COMMODITY",
+                  "timeInForce": ["GTC", "IOC"],
+                  "orderTypes": ["LIMIT", "MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET"]}
+        self.exchange.filters.return_value = silver
+        checks, leverage = check_account(self.exchange, "XAGUSDT")
+        self.assertTrue(all(checks.values()))
+        self.assertEqual(leverage, 5)
+        self.exchange.account.reset_mock()
+        for change in ({"symbol": "CLUSDT", "baseAsset": "CL"}, {"underlyingType": "EQUITY"},
+                       {"quoteAsset": "USDC"}, {"marginAsset": "USDC"}, {"timeInForce": ["GTC"]},
+                       {"status": "PENDING_TRADING"}, {"orderTypes": ["LIMIT", "MARKET", "STOP_MARKET"]},
+                       {"orderTypes": ["LIMIT", "MARKET", "TAKE_PROFIT_MARKET"]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.exchange.filters.return_value = dict(silver, **change)
+                check_account(self.exchange, change.get("symbol", "XAGUSDT"))
+        self.exchange.account.assert_not_called()
+
     def test_isolated_preflight_matches_requested_auto_add_margin(self):
         self.exchange.position_mode.return_value = False
         for actual in (False, True, "true"):

@@ -17,15 +17,18 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request
 
-from .live_http import RestPool
+from . import request_limits
+from .live_http import MAX_ERROR_BYTES, RestPool
 from .live_trade_socket import NotSent, TradeSocket, Unconfirmed
 from .market import (
-    INTERVAL_MS, MarketDataError, _REQUEST_WEIGHT_BUDGET, _decimal, _integer, _symbol,
+    INTERVAL_MS, MarketDataError, _decimal, _integer, _symbol,
     parse_kline,
 )
 
 
 LOGGER = logging.getLogger(__name__)
+TARGET_WORKING_TYPE = "CONTRACT_PRICE"
+STOP_WORKING_TYPE = "MARK_PRICE"
 _ORIGINS = {
     "demo": "https://demo-fapi.binance.com",
     "production": "https://fapi.binance.com",
@@ -69,6 +72,7 @@ _EXCHANGE_ERRORS = {
     -4061: "委托方向与持仓模式不一致",
     -4116: "客户端订单号重复",
     -4164: "委托名义金额低于合约下限",
+    -4411: "币安要求当前账户签署 TradFi 永续合约协议",
     -5022: "订单未通过成交类型限制",
 }
 
@@ -217,6 +221,25 @@ def _network_error_type(exc):
     return "network"
 
 
+def supports_execution(contract, symbol):
+    """Check each environment's exchangeInfo before sizing or syncing a task."""
+    if (not isinstance(contract, dict) or contract.get("status") != "TRADING"
+            or contract.get("marginAsset") != "USDT" or contract.get("symbol", symbol) != symbol):
+        return False
+    if symbol != "XAGUSDT" and contract.get("contractType") == "PERPETUAL":
+        return contract.get("quoteAsset", "USDT") == "USDT"
+    # The paper catalog covers other commodities too. Only silver is enabled
+    # here, and only if IOC entry, protective exits and market exit are listed.
+    kinds = contract.get("orderTypes")
+    tif = contract.get("timeInForce")
+    return (symbol == contract.get("symbol") == "XAGUSDT"
+            and contract.get("contractType") == "TRADIFI_PERPETUAL"
+            and contract.get("underlyingType") == "COMMODITY"
+            and contract.get("baseAsset") == "XAG" and contract.get("quoteAsset") == "USDT"
+            and isinstance(tif, list) and "IOC" in tif and isinstance(kinds, list)
+            and all(k in kinds for k in ("LIMIT", "MARKET", "STOP_MARKET", "TAKE_PROFIT_MARKET")))
+
+
 def _valid_contract(row):
     """Require all contract fields used by the live sizing and risk checks."""
     if not isinstance(row, dict) or not isinstance(row.get("filters"), list):
@@ -293,6 +316,7 @@ class BinanceExecution:
         self._brackets = {}
         self._clock_lock = threading.Lock()
         self._clock_sample = None
+        self.production_market = None
 
     def enable_demo_failover(self):
         """Called before publishing a client for a bound demo credential."""
@@ -345,6 +369,18 @@ class BinanceExecution:
     def sending_via(self):
         return getattr(self._local, "transport", "REST")
 
+    @property
+    def budget(self):
+        return request_limits.DEMO if self.environment == "demo" else request_limits.PRODUCTION
+
+    def protection_read(self, fn, *args, **kwargs):
+        """Only owned exposure checks can use the reserve, never a flat audit."""
+        self._local.protection = True
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._local.protection = False
+
     def _request(self, method, endpoint, params, **options):
         routes = self._demo_routes
         if routes is None:
@@ -376,7 +412,13 @@ class BinanceExecution:
         trading_write = signed and method != "GET"
         stop_event = self._entry_stop_event if entry or user_stream else self._stop_event
         try:
-            _REQUEST_WEIGHT_BUDGET.acquire(weight, stop_event=stop_event)
+            priority = (not entry and (endpoint in ("/fapi/v1/order", "/fapi/v1/algoOrder")
+                                       or getattr(self._local, "protection", False)))
+            self.budget.acquire(weight, stop_event=stop_event, priority=priority, wait=False)
+        except request_limits.BudgetUnavailable as exc:
+            if entry:
+                raise ExchangeRequestCancelled() from exc
+            raise ExchangeError(str(exc), diagnostics={"error_type": "budget", "endpoint": endpoint}) from exc
         except MarketDataError as exc:
             # The budget only raises MarketDataError when its stop event cancels the wait.
             raise ExchangeRequestCancelled() from exc
@@ -423,6 +465,10 @@ class BinanceExecution:
                 details["http_status"] = int(status)
             if error.code is not None:
                 details["binance_code"] = error.code
+            if status in (418, 429):
+                limits = self.budget.snapshot()
+                details.update(cooldown_until_ms=limits.get("cooldown_until_ms"),
+                               used_weight_1m=limits.get("exchange_used"))
             error.diagnostics = details
             LOGGER.warning("%s Binance request failed %s", time.strftime("%Y-%m-%dT%H:%M:%S%z"), json.dumps(details))
             return error
@@ -434,19 +480,21 @@ class BinanceExecution:
         try:
             with self._open(request, timeout=min(self._timeout, 2) if probe else self._timeout) as response:
                 status = response.status
+                self.budget.observe(getattr(response, "headers", None), status)
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
                 if (self._opener is None and len(raw) <= _MAX_RESPONSE_BYTES
                         and getattr(response, "length", None) not in (0, None)):
                     raise HTTPException("Incomplete response")
         except HTTPError as exc:
             status = exc.code
-            if exc.code in (418, 429):
-                self._apply_rate_limit(exc.headers, exc.code)
+            self.budget.observe(exc.headers, exc.code)
             try:
                 with exc:
-                    error_payload = json.loads(exc.read(8192))
+                    body = exc.read(MAX_ERROR_BYTES + 1)
+                    error_payload = json.loads(body) if len(body) <= MAX_ERROR_BYTES else None
             except (OSError, HTTPException, ValueError):
                 error_payload = None
+            self.budget.ban_notice(status, error_payload)
             raise failure(_exchange_error(trading_write, status, error_payload), "http") from None
         except (URLError, OSError, HTTPException, ValueError) as exc:
             raise failure(_exchange_error(trading_write), _network_error_type(exc)) from None
@@ -457,6 +505,7 @@ class BinanceExecution:
         except (ValueError, TypeError):
             raise failure(_exchange_error(trading_write), "invalid_json") from None
         if not 200 <= status < 300:
+            self.budget.ban_notice(status, data)
             raise failure(_exchange_error(trading_write, status, data), "http") from None
         if isinstance(data, dict) and type(data.get("code")) is int and data["code"] < 0:
             raise failure(_exchange_error(trading_write, status, data), "binance") from None
@@ -469,19 +518,16 @@ class BinanceExecution:
                 raise failure(exc, "invalid_response") from None
         return data
 
-    @staticmethod
-    def _apply_rate_limit(headers, status):
-        try:
-            seconds = float(headers["Retry-After"])
-            if not 0 < seconds < float("inf"):
-                raise ValueError("invalid Retry-After")
-        except (KeyError, ValueError, TypeError):
-            seconds = 120 if status == 418 else 60
-        _REQUEST_WEIGHT_BUDGET.defer(seconds)
-
     def server_time(self):
+        started = time.monotonic()
         data = self._request("GET", "/fapi/v1/time", {}, signed=False)
-        return _time(data.get("serverTime"))
+        stamp = _time(data.get("serverTime"))
+        if self.production_market is not None and self.environment == "production":
+            try:
+                self.production_market.observe_clock(started, stamp)
+            except Exception:
+                LOGGER.warning("Public clock unavailable to paper consumers")
+        return stamp
 
     def _candle_time(self, *, required_ms=None):
         # Share only confirmed exchange observations. The elapsed time is an
@@ -683,7 +729,7 @@ class BinanceExecution:
             return self._request("GET", "/fapi/v1/order",
                                  {"symbol": _normalize_symbol(symbol), "origClientOrderId": _client_id(client_id)})
         except ExchangeError as exc:
-            if exc.code == -2013:
+            if exc.code == -2013 and exc.diagnostics.get("http_status") in (200, 400):
                 return None
             raise
 
@@ -692,7 +738,7 @@ class BinanceExecution:
         try:
             data = self._request("GET", "/fapi/v1/algoOrder", {"clientAlgoId": _client_id(client_id)})
         except ExchangeError as exc:
-            if exc.code == -2013:
+            if exc.code == -2013 and exc.diagnostics.get("http_status") in (200, 400):
                 return None
             raise
         if data.get("symbol") != symbol:
@@ -792,6 +838,7 @@ class BinanceExecution:
                     return {symbol: copy.deepcopy(self._metadata[symbol]) for symbol in requested}
                 versions = self._contract_versions.copy()
             data = self._request("GET", "/fapi/v1/exchangeInfo", {}, signed=False)
+            self.budget.exchange_info(data)
             rows = data.get("symbols")
             if not isinstance(rows, list) or not rows:
                 raise ExchangeError("币安合约规则响应无效")
@@ -803,6 +850,11 @@ class BinanceExecution:
                     contracts[row["symbol"]] = row
             if not requested.issubset(contracts):
                 raise ExchangeError("币安响应缺少有效的合约规则")
+            if self.production_market is not None and self.environment == "production":
+                try:
+                    self.production_market.observe_info(data)
+                except Exception:
+                    LOGGER.warning("Public metadata unavailable to paper consumers")
             with self._contract_lock:
                 # A concurrent configuration change takes precedence over this response.
                 for symbol, version in self._contract_versions.items():
@@ -906,7 +958,7 @@ class BinanceExecution:
 
     def _ws_ioc(self, stream, params, before_send):
         try:
-            _REQUEST_WEIGHT_BUDGET.acquire(1, stop_event=self._entry_stop_event)
+            self.budget.acquire(1, stop_event=self._entry_stop_event, wait=False)
         except MarketDataError as exc:
             raise ExchangeRequestCancelled() from exc
 
@@ -930,7 +982,14 @@ class BinanceExecution:
             raise _exchange_error(True)
         if status != 200:
             if status in (418, 429):
-                self._apply_rate_limit({}, status)
+                error_info = reply.get("error")
+                retry = reply.get("retryAfter")
+                if retry is None and isinstance(error_info, dict):
+                    retry = error_info.get("retryAfter")
+                    if retry is None and isinstance(error_info.get("data"), dict):
+                        retry = error_info["data"].get("retryAfter")
+                self.budget.observe({"Retry-After": retry}, status)
+                self.budget.ban_notice(status, error_info)
             if status < 400 or reply.get("result") is not None:
                 raise _exchange_error(True)
             error = _exchange_error(True, status, reply.get("error"))
@@ -958,13 +1017,19 @@ class BinanceExecution:
             raise _exchange_error(True) from None
         return result
 
-    def protect(self, symbol, side, qty, trigger, kind, client_id, *, position_side=None):
+    def protect(self, symbol, side, qty, trigger, kind, client_id, *, position_side=None, working_type=None):
         if kind not in ("STOP_MARKET", "TAKE_PROFIT_MARKET"):
             raise ExchangeError("币安保护单类型无效")
+        if working_type is None:
+            working_type = STOP_WORKING_TYPE if kind == "STOP_MARKET" else TARGET_WORKING_TYPE
+        # Only take-profit orders can use the contract's last traded price.
+        if working_type not in ("MARK_PRICE", "CONTRACT_PRICE") or (
+                kind == "STOP_MARKET" and working_type != STOP_WORKING_TYPE):
+            raise ExchangeError("币安保护单触发价格类型无效")
         params = {
             "algoType": "CONDITIONAL", "symbol": _normalize_symbol(symbol), "side": _side(side),
             "type": kind, "triggerPrice": _amount(trigger, "触发价"),
-            "workingType": "MARK_PRICE", "clientAlgoId": _client_id(client_id),
+            "workingType": working_type, "clientAlgoId": _client_id(client_id),
         }
         hedge = position_side is not None and _closing_position_side(side, position_side) != "BOTH"
         if hedge:

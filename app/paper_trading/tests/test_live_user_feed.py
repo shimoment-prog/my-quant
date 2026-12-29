@@ -284,6 +284,9 @@ class AccountEventTests(unittest.TestCase):
         self.assertFalse(self.live.connected)
         self.market.account.side_effect = None
         self.tick(100)
+        self.assertFalse(self.live.connected)
+        self.market.ioc.assert_not_called()
+        self.tick(2900)
         self.market.ioc.assert_not_called()
         self.assertTrue(self.live.connected)
         self.tick(100)

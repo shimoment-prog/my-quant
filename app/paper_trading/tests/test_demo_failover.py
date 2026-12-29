@@ -25,8 +25,9 @@ ACCOUNT = {"assets": [{"asset": "USDT", "marginBalance": "100", "availableBalanc
 
 class DemoFailoverTests(unittest.TestCase):
     def setUp(self):
-        budget = patch(MODULE + "._REQUEST_WEIGHT_BUDGET")
+        budget = patch(MODULE + ".request_limits.DEMO")
         self.budget = budget.start()
+        self.budget.snapshot.side_effect = lambda: {"generation": 0}
         self.addCleanup(budget.stop)
 
     def client(self, *results, **kwargs):
@@ -48,7 +49,7 @@ class DemoFailoverTests(unittest.TestCase):
         self.assertEqual(client.rest_route, "backup")
         self.assertNotIn("SENSITIVE", str(logs.output))
         self.assertNotIn("signature", str(logs.output))
-        self.assertEqual(self.budget.acquire.call_args_list, [call(5, stop_event=None)] * 2)
+        self.assertEqual(self.budget.acquire.call_args_list, [call(5, stop_event=None, priority=False, wait=False)] * 2)
         first, second = map(read_params, self.opener.requests)
         self.assertEqual((first["timestamp"], second["timestamp"]), ("1000", "2000"))
         self.assertNotEqual(first["signature"], second["signature"])
@@ -158,7 +159,7 @@ class DemoFailoverTests(unittest.TestCase):
                     client.account()
                 self.assertEqual(self.hosts(), [PRIMARY])
                 self.assertEqual(client.rest_route, "primary")
-        self.assertEqual(self.budget.defer.call_args_list, [call(60), call(120)])
+        self.assertEqual([c.args[1] for c in self.budget.observe.call_args_list if c.args[1] in (429, 418)], [429, 418])
 
     def test_both_routes_failed_or_malformed_backup_do_not_switch(self):
         for result in (TimeoutError(), response({"positions": []}), rejection(401, -2015),

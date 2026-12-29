@@ -3,6 +3,7 @@ from decimal import Decimal, InvalidOperation
 from time import monotonic
 
 from .binance_execution import ExchangeError, ExchangeRequestCancelled
+from .live_reads import wait_reads
 
 
 class ConfigurationBlocked(ValueError):
@@ -31,6 +32,7 @@ def _guard(client, pool, symbol, allowed):
     else:
         futures = [pool.submit(fn) for fn in (client.account_position_risk, client.account_open_orders,
                                                client.account_open_algos)]
+    wait_reads(futures, timeout=5)
     positions, orders, algos = [f.result() for f in futures]
     if symbol:
         if not isinstance(positions, dict):

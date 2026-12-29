@@ -134,17 +134,25 @@ class Manager:
             rt = Runtime(task, state, legacy_task_names=legacy_names)
             self.tasks[task["id"]] = rt
             self._save(rt, migration_events)
+        self.online = False
         if online:
-            threading.Thread(target=self.refresh_market, name="market-catalog", daemon=True).start()
-            for rt in list(self.tasks.values()):
-                if rt.task["status"] in {"running", "paused", "starting"} or (
-                        rt.task["status"] == "error" and rt.engine.state["position"]):
-                    # Replay validated exchange history before applying newer live events.
-                    rt.task["recovery_in_progress"] = True
-                    self._sync_status(rt)
-                    self._spawn_start(rt, restoring=True)
-                elif rt.task["status"] == "stopped":
-                    self._capture_final_bar(rt)
+            self.start()
+
+    def start(self):
+        """The server registers production sources before paper recovery begins."""
+        with self.lock:
+            if self.online or self.closed.is_set():
+                return
+            self.online = True
+        threading.Thread(target=self.refresh_market, name="market-catalog", daemon=True).start()
+        for rt in list(self.tasks.values()):
+            if rt.task["status"] in {"running", "paused", "starting"} or (
+                    rt.task["status"] == "error" and rt.engine.state["position"]):
+                rt.task["recovery_in_progress"] = True
+                self._sync_status(rt)
+                self._spawn_start(rt, restoring=True)
+            elif rt.task["status"] == "stopped":
+                self._capture_final_bar(rt)
 
     def refresh_market(self):
         try:
@@ -494,6 +502,8 @@ class Manager:
             step = INTERVAL_MS[rt.task["interval"]]
             opened = stamp // step * step
             if opened < last_close:
+                return
+            if rt.partial and rt.partial.get("closed") and rt.partial.get("open_time_ms") == opened:
                 return
             config = copy.deepcopy(rt.task["config"])
         def capture():
@@ -1035,7 +1045,11 @@ class Manager:
                                 events.append(self._event("auto_resumed", "历史补算完成，继续实时模拟"))
                             self._save(rt, events)
             if kind == "quote":
+                # The gap may contain trades from before the close. Replay
+                # those in exchange order before advancing a shared candle.
                 with rt.lock:
+                    if rt.task["recovery_in_progress"]:
+                        return
                     previous_id = rt.engine.state.get("last_trade_id")
                     next_id = data.get("trade_id")
                     missing = (previous_id is not None and next_id is not None and
@@ -1043,8 +1057,29 @@ class Manager:
                                int(next_id) > int(previous_id) + 1)
                 if missing and not self._try_reconcile(rt, lifecycle=lifecycle):
                     return
+                # Quotes and confirmed candles arrive on distinct channels.
+                # Hold the first post-close trade on this account worker only.
+                before_quote = getattr(self.client, "before_quote", None)
+                if before_quote is not None:
+                    with rt.lock:
+                        if rt.task["recovery_in_progress"]:
+                            return
+                        key = rt.task["symbol"], rt.task["interval"]
+                        opened = rt.engine.state["last_bar_close_ms"]
+                    if opened is not None and data["timestamp_ms"] >= opened + INTERVAL_MS[key[1]]:
+                        pending = before_quote(key, opened)
+                        if pending is not None and data["timestamp_ms"] < opened + 2 * INTERVAL_MS[key[1]]:
+                            self._deliver_feed_event(rt, "bar", numeric_candle(pending), lifecycle)
+                        elif not self._try_reconcile(rt, lifecycle=lifecycle):
+                            return
+                        with rt.lock:
+                            if (not self._is_current(rt, lifecycle) or rt.task["recovery_in_progress"]
+                                    or rt.engine.state["last_bar_close_ms"] <= opened):
+                                return
             elif kind == "bar":
                 with rt.lock:
+                    if rt.task["recovery_in_progress"]:
+                        return
                     missing = data["open_time_ms"] > (rt.engine.state["last_bar_close_ms"] or 0)
                 if missing and not self._try_reconcile(rt, lifecycle=lifecycle):
                     return
@@ -1091,7 +1126,8 @@ class Manager:
                         detach = True
                         events.append(self._event("stopped", "持仓已结束，任务完成"))
                 elif kind == "bar":
-                    if rt.task["recovery_in_progress"]:
+                    if (rt.task["recovery_in_progress"] or
+                            data["open_time_ms"] < (rt.engine.state.get("last_bar_close_ms") or 0)):
                         return
                     events += self._consume_controls(rt, data["close_time_ms"] + 1)
                     if rt.task["status"] == "stopped":

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="646" viewBox="0 0 960 646" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">交易执行停顿与恢复</title>
+  <desc id="desc">每个账户独立监测执行心跳。只读操作超时后丢弃迟到结果。心跳停顿时阻止新开仓，恢复后先对账。已发出的委托只按原单查询。</desc>
+  <style>
+    text { font: 17px "PingFang SC", "Microsoft YaHei", sans-serif; fill: #374d63; }
+    .title { font-size: 24px; font-weight: 650; fill: #142d46; }
+    .h { font-size: 20px; font-weight: 600; fill: #163653; }
+    .warn { fill: #914c0b; }
+    .ok { fill: #056c64; }
+    .box { fill: #eff6ff; stroke: #b9cfe8; }
+    .wait { fill: #fff6e7; stroke: #eac88c; }
+    .arrow { stroke: #637f99; stroke-width: 2; marker-end: url(#tip); fill: none; }
+  </style>
+  <defs>
+    <marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0L7 3.5L0 7Z" fill="#637f99"/>
+    </marker>
+  </defs>
+  <rect width="960" height="646" rx="16" fill="#f8fafc"/>
+  <text x="28" y="44" class="title">执行停顿时怎样保护账户</text>
+  <text x="930" y="42" text-anchor="end">合约测试账户与正式子账户各自独立</text>
+  <g text-anchor="middle">
+    <rect class="box" x="28" y="72" width="432" height="122" rx="12"/>
+    <text x="244" y="109" class="h">交易主循环</text>
+    <text x="244" y="141">并行读取账户、仓位与委托</text>
+    <text x="244" y="169">每完成一轮处理，更新一次执行心跳</text>
+    <rect class="box" x="500" y="72" width="432" height="122" rx="12"/>
+    <text x="716" y="109" class="h">独立监测线程</text>
+    <text x="716" y="141">每秒检查心跳，调度标记价核验</text>
+    <text x="716" y="169">行情推送和页面刷新均不更新执行心跳</text>
+    <path class="arrow" d="M244 194V230"/>
+    <path class="arrow" d="M716 194V230"/>
+    <rect class="wait" x="28" y="234" width="432" height="120" rx="12"/>
+    <text x="244" y="269" class="h warn">账户只读等待达到 15 秒</text>
+    <text x="244" y="302">结束本轮等待，丢弃迟到结果</text>
+    <text x="244" y="330">清除过期快照，安排重新核对</text>
+    <rect class="wait" x="500" y="234" width="432" height="120" rx="12"/>
+    <text x="716" y="269" class="h warn">执行心跳停顿 30 秒</text>
+    <text x="716" y="302">阻止新开仓，显示警告并记录阻塞位置</text>
+    <text x="716" y="330">等待本轮结束，保留唯一的执行主循环</text>
+    <path class="arrow" d="M244 354V390"/>
+    <path class="arrow" d="M716 354V390"/>
+    <rect x="28" y="394" width="904" height="102" rx="12" fill="#e5f6f2" stroke="#90ccbf"/>
+    <text x="480" y="432" class="h ok">停顿恢复或限流冷却到期后，先对账再判断新信号</text>
+    <text x="480" y="467">重新核对账户、持仓模式、仓位和委托。通过后仍须检查信号有效期、价格和风控。</text>
+  </g>
+  <rect x="28" y="524" width="904" height="96" rx="12" fill="#163653"/>
+  <text x="54" y="561" class="h" style="fill:white">已尝试发送的订单始终按原订单号核对</text>
+  <text x="54" y="594" style="fill:#e7f0fc">保留资金预留，结果未明时禁止重发。已确认的止盈和止损继续在币安执行。</text>
+</svg>

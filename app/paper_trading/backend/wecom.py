@@ -211,6 +211,8 @@ def live_trade_message(environment, event_type, task, details):
             f"成交数量：{quantity_text}",
             f"止盈触发价：{trigger('target')}",
             f"止损触发价：{trigger('stop')}",
+            ("触发依据：止盈按最新成交价，止损按标记价"
+             if details.get("target_working_type") == "CONTRACT_PRICE" else "触发依据：止盈止损均按标记价"),
             f"保护单：{protection_status}",
             "",
             f"开仓保证金设置：{usdt('margin')}",
@@ -277,6 +279,8 @@ def live_event_message(environment, event_type, message, time_ms, task, details)
     elif event_type == "residual" and message.startswith("应急平仓委托异常"):
         event_type = "emergency_close"
     icon, title, action = connection_alert or LIVE_ALERTS.get(event_type, ("🟠", "执行事件待核对", None))
+    if event_type == "rejected" and "（代码 -4411）" in message:
+        action = "请在对应币安账户核对 TradFi-Perps 协议。本轮信号已结束，不会补单。"
     is_notice = icon in ("✅", "🟢")
     category = "通知" if is_notice else "告警"
     lines = [f"{icon} 实盘交易{category} · {title}", "", f"环境：{live_environment_name(environment)}"]

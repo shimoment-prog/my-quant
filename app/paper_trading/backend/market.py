@@ -14,11 +14,16 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import deque
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
+
+if __package__:
+    from .request_limits import MarketDataError, PRODUCTION as _REQUEST_WEIGHT_BUDGET, RequestWeightBudget as _RequestWeightBudget
+else:
+    from request_limits import MarketDataError, PRODUCTION as _REQUEST_WEIGHT_BUDGET, RequestWeightBudget as _RequestWeightBudget
 
 
 INTERVALS = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h",
@@ -27,7 +32,7 @@ INTERVAL_MS = dict(zip(INTERVALS, [60_000, 180_000, 300_000, 900_000,
                                  1_800_000, 3_600_000, 7_200_000, 14_400_000,
                                  21_600_000, 28_800_000, 43_200_000, 86_400_000]))
 REST_URL = "https://fapi.binance.com"
-WEBSOCKET_URL = "wss://fstream.binance.com/stream?streams="
+WEBSOCKET_URL = "wss://fstream.binance.com/market/stream?streams="
 LOGGER = logging.getLogger(__name__)
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _DAY_MS = INTERVAL_MS["1d"]
@@ -35,66 +40,8 @@ _AGG_TRADE_REST_WINDOW_MS = 2 * _DAY_MS
 _ARCHIVE_TRADE_THRESHOLD = 10_000
 
 
-class MarketDataError(ValueError):
-    """An upstream response is unavailable or not safe to use as market data."""
-
-
 class _AggTradeWindowExpired(MarketDataError):
     """Binance no longer serves the requested trade or time from its REST window."""
-
-
-class _RequestWeightBudget:
-    """One process-wide rolling budget, including failed request attempts.
-
-    Waiting outside the lock allows all feeds to share the same allowance.
-    Clock/wait injection keeps budget and cooldown checks entirely offline.
-    """
-
-    def __init__(self, capacity: int = 1800, window_seconds: float = 60,
-                 clock: Optional[Callable[[], float]] = None,
-                 wait: Optional[Callable[[float], Any]] = None):
-        if capacity <= 0 or window_seconds <= 0:
-            raise ValueError("request budget and window must be positive")
-        self.capacity = capacity
-        self.window_seconds = window_seconds
-        self._clock = clock or time.monotonic
-        self._wait = wait or time.sleep
-        self._requests = deque()
-        self._used = 0
-        self._blocked_until = 0.0
-        self._lock = threading.Lock()
-
-    def acquire(self, weight: int, stop_event=None) -> None:
-        if not isinstance(weight, int) or isinstance(weight, bool) or not 0 < weight <= self.capacity:
-            raise ValueError("request weight exceeds available budget")
-        while True:
-            if stop_event is not None and stop_event.is_set():
-                raise MarketDataError("historical market request cancelled")
-            with self._lock:
-                now = self._clock()
-                while self._requests and self._requests[0][0] <= now - self.window_seconds:
-                    self._used -= self._requests.popleft()[1]
-                if now >= self._blocked_until and self._used + weight <= self.capacity:
-                    self._requests.append((now, weight))
-                    self._used += weight
-                    return
-                delay = max(0.0, self._blocked_until - now)
-                if self._used + weight > self.capacity:
-                    delay = max(delay, self._requests[0][0] + self.window_seconds - now)
-            delay = min(max(delay, 0.001), 1.0)
-            if stop_event is not None:
-                if stop_event.wait(delay):
-                    raise MarketDataError("historical market request cancelled")
-            else:
-                self._wait(delay)
-
-    def defer(self, seconds: float) -> None:
-        """Apply an exchange 429 Retry-After cooldown to every local client."""
-        with self._lock:
-            self._blocked_until = max(self._blocked_until, self._clock() + seconds)
-
-
-_REQUEST_WEIGHT_BUDGET = _RequestWeightBudget()
 
 
 def _integer(value: Any, name: str) -> int:
@@ -232,12 +179,10 @@ class BinancePublicClient:
         # Conservative klines cost covers every allowed limit, including warmup.
         weight = (20 if path == "/fapi/v1/aggTrades" else
                   1 if path in ("/fapi/v1/time", "/fapi/v1/exchangeInfo") else 10)
-        if stop_event is None:
-            _REQUEST_WEIGHT_BUDGET.acquire(weight)
-        else:
-            _REQUEST_WEIGHT_BUDGET.acquire(weight, stop_event=stop_event)
+        _REQUEST_WEIGHT_BUDGET.acquire(weight, stop_event=stop_event, paper=True)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                _REQUEST_WEIGHT_BUDGET.observe(getattr(response, "headers", None))
                 raw = response.read(_MAX_RESPONSE_BYTES + 1)
             if stop_event is not None and stop_event.is_set():
                 raise MarketDataError("historical market request cancelled")
@@ -246,16 +191,17 @@ class BinancePublicClient:
             data = json.loads(raw)
         except urllib.error.HTTPError as exc:
             retry_message = ""
-            if exc.code == 429:
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                try:
-                    seconds = float(retry_after)
-                    if not 0 < seconds < float("inf"):
-                        raise ValueError("invalid Retry-After")
-                except (TypeError, ValueError):
-                    seconds = 60.0
-                _REQUEST_WEIGHT_BUDGET.defer(seconds)
-                retry_message = "; shared cooldown {}s".format(seconds)
+            seconds = _REQUEST_WEIGHT_BUDGET.observe(exc.headers, exc.code)
+            if exc.code in (418, 429):
+                if exc.fp is not None:
+                    with exc:
+                        if exc.code == 418:
+                            try:
+                                _REQUEST_WEIGHT_BUDGET.ban_notice(exc.code, json.loads(exc.read(8192)))
+                            except (OSError, ValueError):
+                                pass
+                retry_message = ("; shared cooldown {}s".format(seconds) if exc.code == 429
+                                 else "; shared cooldown, check exchange ban expiry")
             if path == "/fapi/v1/aggTrades" and exc.code == 400 and exc.fp is not None:
                 try:
                     payload = json.loads(exc.read(4096))
@@ -275,6 +221,8 @@ class BinancePublicClient:
             if path == "/fapi/v1/aggTrades" and data["code"] == -4166:
                 raise _AggTradeWindowExpired("币安逐笔成交接口只支持最近 48 小时（-4166）")
             raise MarketDataError("Binance public error: {}".format(data.get("msg", data["code"])))
+        if path == "/fapi/v1/exchangeInfo":
+            _REQUEST_WEIGHT_BUDGET.exchange_info(data)
         return data
 
     def server_time(self) -> int:
@@ -320,9 +268,15 @@ class BinancePublicClient:
                     raise MarketDataError("missing Binance symbol metadata")
                 parsed = []
                 for item in data["symbols"]:
-                    if (not isinstance(item, dict) or item.get("contractType") != "PERPETUAL"
-                            or item.get("status") != "TRADING" or item.get("quoteAsset") != "USDT"
+                    if (not isinstance(item, dict) or item.get("status") != "TRADING"
+                            or item.get("quoteAsset") != "USDT"
                             or item.get("marginAsset") != "USDT"):
+                        continue
+                    # Commodity perpetuals have a distinct type in the public
+                    # catalog. Live execution validates its own contract types.
+                    commodity = (item.get("contractType") == "TRADIFI_PERPETUAL"
+                                 and item.get("underlyingType") == "COMMODITY")
+                    if item.get("contractType") != "PERPETUAL" and not commodity:
                         continue
                     try:
                         parsed.append(self._parse_symbol(item))
@@ -576,8 +530,9 @@ class MarketFeed:
 
     def __init__(self, symbol: str, interval: str,
                  on_event: Callable[[str, Dict[str, Any]], None],
-                 client: Optional[BinancePublicClient] = None):
+                 client: Optional[BinancePublicClient] = None, *, trades_only=False):
         self.symbol = _symbol(symbol)
+        self.trades_only = trades_only
         if interval not in INTERVAL_MS:
             raise MarketDataError("unsupported candle interval")
         self.interval = interval
@@ -588,6 +543,7 @@ class MarketFeed:
         self._thread = None  # type: Optional[threading.Thread]
         self._socket = None  # type: Any
         self._has_connected = False
+        self._ws_retry = 60
 
     def start(self) -> None:
         with self._lock:
@@ -624,36 +580,45 @@ class MarketFeed:
                                   "source": source})
 
     def _run(self) -> None:
-        socket = None
         try:
-            self._connection("connecting", "正在订阅币安公开成交与K线行情")
-            try:
-                websocket = importlib.import_module("websocket")
-                stream = urllib.parse.quote(self.symbol.lower(), safe="")
-                url = WEBSOCKET_URL + "{}@aggTrade/{}@kline_{}".format(stream, stream, self.interval)
-                socket = websocket.create_connection(url, timeout=min(self.client.timeout, 10),
-                                                     enable_multithread=True)
-                socket.settimeout(1)
-                with self._lock:
-                    self._socket = socket
-                self._run_websocket(websocket, socket)
-            except Exception as exc:
-                if not self._stop.is_set():
-                    LOGGER.warning("Public websocket unavailable for %s %s: %s", self.symbol, self.interval, exc)
-                    self._connection("reconnecting", "WebSocket不可用，切换REST真实逐笔成交轮询：{}".format(
-                        str(exc)[:200]), source="rest_agg_trades")
-            finally:
-                with self._lock:
-                    self._socket = None
-                if socket is not None:
-                    try:
-                        socket.close(timeout=1)
-                    except Exception:
-                        LOGGER.debug("Error releasing public websocket", exc_info=True)
-            if not self._stop.is_set():
-                self._run_rest()
+            while not self._stop.is_set():
+                self._connect_websocket()
+                if self._stop.is_set() or not self._run_rest():
+                    break
+                self._ws_retry = min(300, self._ws_retry * 2)
         finally:
             self._connection("disconnected", "行情订阅已停止")
+
+    def _connect_websocket(self) -> None:
+        socket = None
+        self._connection("connecting", "正在订阅币安公开成交与K线行情")
+        try:
+            websocket = importlib.import_module("websocket")
+            stream = urllib.parse.quote(self.symbol.lower(), safe="")
+            url = WEBSOCKET_URL + stream + "@aggTrade"
+            if not self.trades_only:
+                url += "/{}@kline_{}".format(stream, self.interval)
+            socket = websocket.create_connection(url, timeout=min(self.client.timeout, 4),
+                                                 redirect_limit=0, http_no_proxy=["*"], enable_multithread=True)
+            if socket.getstatus() != 101:
+                raise MarketDataError("公开行情握手失败")
+            socket.settimeout(1)
+            with self._lock:
+                self._socket = socket
+            self._run_websocket(websocket, socket)
+        except Exception as exc:
+            if not self._stop.is_set():
+                LOGGER.warning("Public websocket unavailable for %s %s: %s", self.symbol, self.interval, exc)
+                self._connection("reconnecting", "WebSocket不可用，切换REST真实逐笔成交轮询：{}".format(
+                    str(exc)[:200]), source="rest_agg_trades")
+        finally:
+            with self._lock:
+                self._socket = None
+            if socket is not None:
+                try:
+                    socket.close(timeout=1)
+                except Exception:
+                    LOGGER.debug("Error releasing public websocket", exc_info=True)
 
     def _run_websocket(self, websocket: Any, socket: Any) -> None:
         last_valid = last_ping = time.monotonic()
@@ -687,6 +652,9 @@ class MarketFeed:
                     raise MarketDataError("websocket event exceeds size limit")
                 payload = json.loads(raw)
                 event_data = payload.get("data", payload) if isinstance(payload, dict) else None
+                if self.trades_only and (not isinstance(event_data, dict) or event_data.get("e") != "aggTrade"
+                                         or event_data.get("s") != self.symbol):
+                    continue
                 if isinstance(event_data, dict) and event_data.get("s", self.symbol) != self.symbol:
                     raise MarketDataError("websocket symbol mismatch")
                 if (isinstance(event_data, dict) and event_data.get("e") == "kline"
@@ -705,6 +673,7 @@ class MarketFeed:
             last_valid = time.monotonic()
             if not connected:
                 connected = True
+                self._ws_retry = 60
                 self._connection("connected", "公开实时行情已连接", self._has_connected)
                 self._has_connected = True
             self._emit(*event)
@@ -718,7 +687,7 @@ class MarketFeed:
             result.append(("bar" if candle["close_time_ms"] < server_ms else "partial", candle))
         return result
 
-    def _run_rest(self) -> None:
+    def _run_rest(self) -> bool:
         """Public polling with a minimum 5s interval, plus shared rate limits.
 
         On every recovery seed the latest trade without emitting its old price.
@@ -726,14 +695,16 @@ class MarketFeed:
         """
         last_id = None
         retry_delay = 1.0
+        retry_ws_at = time.monotonic() + self._ws_retry
         while not self._stop.is_set():
+            if time.monotonic() >= retry_ws_at:
+                return True  # Next connection replays from each account's checkpoint.
             try:
                 if last_id is None:
                     seed = self.client.agg_trades(self.symbol, limit=1)
                     if not seed:
                         raise MarketDataError("尚无真实逐笔成交，等待行情")
-                    server_ms = self.client.server_time()
-                    bars = self._rest_bars(server_ms)
+                    bars = [] if self.trades_only else self._rest_bars(self.client.server_time())
                     if self._stop.is_set():
                         break
                     last_id = seed[-1]["trade_id"]
@@ -757,8 +728,7 @@ class MarketFeed:
                             break
                     else:
                         raise MarketDataError("逐笔成交积压超过5000笔，标记缺口后重新同步")
-                    server_ms = self.client.server_time()
-                    bars = self._rest_bars(server_ms)
+                    bars = [] if self.trades_only else self._rest_bars(self.client.server_time())
                     if self._stop.is_set():
                         break
                     for quote in quotes:
@@ -783,3 +753,4 @@ class MarketFeed:
                 if self._stop.wait(retry_delay):
                     break
                 retry_delay = min(30.0, retry_delay * 2)
+        return False

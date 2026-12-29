@@ -61,6 +61,7 @@ class LiveTradeMessageTests(unittest.TestCase):
     def test_missing_fill_keeps_trigger_prices_without_inventing_pnl(self):
         text = live_trade_message("demo", "entry_filled", {}, {"target": 120, "stop": 80})
         self.assertIn("止盈触发价：120.00\n止损触发价：80.00\n", text)
+        self.assertIn("触发依据：止盈止损均按标记价", text)
 
     def test_pending_funding_labels_subtotal_separately_from_final_net(self):
         for subtotal, expected in ((-6.911476, "-6.91"), (0, "+0.00"), (3.25, "+3.25")):
@@ -92,6 +93,18 @@ class LiveTradeMessageTests(unittest.TestCase):
 
 
 class LiveConnectionMessageTests(unittest.TestCase):
+    def test_silver_missing_agreement_points_to_the_matching_account(self):
+        task = {"name": "白银", "symbol": "XAGUSDT"}
+        text = live_event_message("production", "rejected", "币安请求失败（代码 -4411）（HTTP 400）",
+                                  90000, task, {"side": "long"})
+        self.assertIn("开仓被拒", text)
+        self.assertIn("正式子账户", text)
+        self.assertIn("TradFi-Perps", text)
+        self.assertIn("不会补单", text)
+        self.assertNotIn("核对任务设置", text)
+        other = live_event_message("production", "rejected", "保证金不足（代码 -2019）", 90000, task, {})
+        self.assertNotIn("TradFi", other)
+
     def test_warning_reports_last_known_risk_without_request_diagnostics(self):
         text = live_event_message("production", "connection", "交易连接异常，检查币安仓位与保护单", 90_000, {}, {
             "severity": "warning", "elapsed_seconds": 90, "detail": "币安请求失败",

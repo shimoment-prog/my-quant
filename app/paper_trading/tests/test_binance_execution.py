@@ -99,7 +99,7 @@ class BinanceExecutionTests(unittest.TestCase):
                 self.assertNotIn("SENSITIVE", line)
                 self.assertNotIn("ETHUSDT", line)
 
-    def test_shutdown_cancels_a_post_waiting_for_request_weight(self):
+    def test_cooldown_refuses_a_post_without_blocking_shutdown(self):
         stop = Mock(spec=Event)
         stop.is_set.return_value = False
         stop.wait.return_value = True
@@ -108,13 +108,13 @@ class BinanceExecutionTests(unittest.TestCase):
         exchange = OfflineExchange()
         client = BinanceExecution("test-key", "test-secret", opener=exchange, stop_event=stop)
 
-        with patch("app.paper_trading.backend.binance_execution._REQUEST_WEIGHT_BUDGET", budget):
-            with self.assertRaises(ExchangeRequestCancelled) as raised:
+        with patch("app.paper_trading.backend.binance_execution.request_limits.DEMO", budget):
+            with self.assertRaises(ExchangeError) as raised:
                 client.reduce_market("ETHUSDT", "SELL", "0.001", "task:exit")
 
-        stop.wait.assert_called_once_with(1.0)
+        stop.wait.assert_not_called()
         self.assertFalse(raised.exception.uncertain)
-        self.assertEqual(raised.exception.diagnostics, {})
+        self.assertEqual(raised.exception.diagnostics["error_type"], "budget")
         self.assertEqual(exchange.requests, [])
 
     def test_shutdown_after_weight_acquisition_cancels_before_opening_request(self):
@@ -122,9 +122,9 @@ class BinanceExecutionTests(unittest.TestCase):
         exchange = OfflineExchange()
         client = BinanceExecution("test-key", "test-secret", opener=exchange, stop_event=stop)
         budget = Mock()
-        budget.acquire.side_effect = lambda weight, stop_event: stop_event.set()
+        budget.acquire.side_effect = lambda weight, stop_event, **kw: stop_event.set()
 
-        with patch("app.paper_trading.backend.binance_execution._REQUEST_WEIGHT_BUDGET", budget):
+        with patch("app.paper_trading.backend.binance_execution.request_limits.DEMO", budget):
             with self.assertRaises(ExchangeRequestCancelled) as raised:
                 client.ioc("ETHUSDT", "BUY", "0.001", "1234", "task:entry")
 
@@ -209,6 +209,7 @@ class BinanceExecutionTests(unittest.TestCase):
         self.assertNotIn("quantity", close_params)
         self.assertNotIn("reduceOnly", close_params)
         quantity_params = read_params(quantity)
+        self.assertEqual(quantity_params["workingType"], "CONTRACT_PRICE")
         self.assertEqual(quantity_params["reduceOnly"], "true")
         self.assertEqual(quantity_params["quantity"], "0.003")
         self.assertNotIn("closePosition", quantity_params)
@@ -236,6 +237,18 @@ class BinanceExecutionTests(unittest.TestCase):
                 self.assertEqual(raised.exception.uncertain, uncertain)
                 self.assertNotIn("SENSITIVE", str(raised.exception))
                 self.assertNotIn("test-secret", str(raised.exception))
+
+    def test_tradfi_agreement_rejection_has_actionable_message(self):
+        exchange = OfflineExchange(rejection(400, -4411))
+        client = BinanceExecution("test-key", "test-secret", "production", opener=exchange)
+        with self.assertRaises(ExchangeError) as raised:
+            client.ioc("XAGUSDT", "BUY", "1", "40", "task:entry")
+        self.assertFalse(raised.exception.uncertain)
+        self.assertEqual(raised.exception.code, -4411)
+        self.assertIn("签署 TradFi 永续合约协议", str(raised.exception))
+        self.assertIn("-4411", str(raised.exception))
+        self.assertNotIn("SENSITIVE", str(raised.exception))
+        self.assertEqual(len(exchange.requests), 1)
 
     def test_query_not_found_and_empty_one_way_position(self):
         exchange = OfflineExchange(rejection(400, -2013), rejection(400, -2013),
@@ -288,6 +301,22 @@ class BinanceExecutionTests(unittest.TestCase):
         for row in params[2:4]:
             self.assertEqual(row["closePosition"], "true")
             self.assertNotIn("quantity", row)
+
+    def test_trigger_sources_for_hedged_close_in_both_environments(self):
+        for env in ("demo", "production"):
+            exchange = OfflineExchange(*(response({"algoId": i}) for i in range(3)))
+            client = BinanceExecution("test-key", "test-secret", env, opener=exchange)
+            for kind, override in (("STOP_MARKET", None), ("TAKE_PROFIT_MARKET", None),
+                                   ("TAKE_PROFIT_MARKET", "MARK_PRICE")):
+                client.protect("ETHUSDT", "BUY", None, "1500", kind, "task:close",
+                               position_side="SHORT", working_type=override)
+            params = [read_params(req) for req in exchange.requests]
+            self.assertEqual([p["workingType"] for p in params], ["MARK_PRICE", "CONTRACT_PRICE", "MARK_PRICE"])
+            self.assertTrue(all(p["closePosition"] == "true" and p["positionSide"] == "SHORT" for p in params))
+            for kind, invalid in (("STOP_MARKET", "CONTRACT_PRICE"), ("TAKE_PROFIT_MARKET", "INDEX_PRICE")):
+                with self.assertRaises(ExchangeError):
+                    client.protect("ETHUSDT", "BUY", None, "1500", kind, "task:close", working_type=invalid)
+            self.assertEqual(len(exchange.requests), 3)
 
     def test_hedge_protection_and_emergency_exit_reject_opening_directions(self):
         exchange = OfflineExchange()
